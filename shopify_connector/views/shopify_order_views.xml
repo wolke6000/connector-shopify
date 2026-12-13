@@ -247,10 +247,6 @@
                         <group string="State and Risk">
                             <field name="order_confirmation_policy" />
                             <field
-                                name="auto_confirm_order_date_from"
-                                invisible="order_confirmation_policy != 'auto'"
-                            />
-                            <field
                                 name="auto_confirm_paid"
                                 invisible="order_confirmation_policy != 'auto'"
                             />
@@ -271,7 +267,6 @@
                         <group string="Historical Import">
                             <field name="order_import_date_from" />
                             <field name="order_import_date_to" />
-                            <field name="order_drift_since" />
                             <button
                                 name="action_import_orders"
                                 type="object"

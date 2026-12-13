@@ -560,32 +560,6 @@ class TestShopifyInboundFulfillment(TransactionCase):
         self.assertEqual(picking.state, "done")
         self.assertEqual(self.order_binding.fulfillment_ids.picking_id, picking)
 
-    def test_historical_draft_requires_manual_confirmation(self):
-        from datetime import datetime
-
-        self._stock(self.widget, 2)
-        self._stock(self.gadget, 2)
-        self.instance.auto_confirm_order_date_from = datetime(2026, 11, 7)
-        self.order_binding.created_at = datetime(2026, 9, 1)
-        fulfillment = self._import(
-            self._payload(951, [(self.widget_line, 2), (self.gadget_line, 2)])
-        )
-        self.assertEqual(self.sale.state, "draft")
-        self.assertEqual(fulfillment.state, "error")
-        self.assertIn("Historical order", fulfillment.error_message)
-
-    def test_inbound_delivery_does_not_enable_fulfillment_export(self):
-        self.instance.fulfillment_export_enabled = False
-        self._stock(self.widget, 2)
-        self._stock(self.gadget, 2)
-        self.sale.action_confirm()
-        fulfillment = self._import(
-            self._payload(952, [(self.widget_line, 2), (self.gadget_line, 2)])
-        )
-        self.assertEqual(fulfillment.state, "synced")
-        self.assertEqual(self.sale.picking_ids.state, "done")
-        self.assertFalse(self.instance.fulfillment_export_enabled)
-
     def test_webhook_fallback_uses_order_line_id_not_fulfillment_line_id(self):
         self._stock(self.widget, 2)
         self._stock(self.gadget, 2)

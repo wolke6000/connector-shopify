@@ -495,15 +495,6 @@ class ShopifyInstanceOrderConfig(models.Model):
     )
     auto_confirm_paid = fields.Boolean(default=True)
     auto_confirm_partially_paid = fields.Boolean(default=True)
-    # SW-OCA-002: policy cutoff distinct from payment-driven confirmation.
-    # See docs/OCA-DEVIATIONS.md.
-    auto_confirm_order_date_from = fields.Datetime(
-        string="Auto-confirm Orders From",
-        help=(
-            "Only Shopify orders created on or after this timestamp "
-            "may be automatically confirmed."
-        ),
-    )
     refund_uninvoiced_policy = fields.Selection(
         [("adjust", "Adjust Order"), ("cancel", "Cancel Fully Refunded Order")],
         required=True,
@@ -558,8 +549,9 @@ class ShopifyInstanceOrderConfig(models.Model):
     order_drift_since = fields.Datetime(
         string="Sync Orders Updated Since",
         copy=False,
-        help="Orders updated in Shopify since this timestamp are reconciled. "
-        "Move it back to recheck older order updates.",
+        help="The order drift job imports again the orders updated in Shopify "
+        "since this date, then moves it to the start of the run. Set an earlier "
+        "date to import older updated orders on the next run.",
     )
     # SW-OCA-003: persisted pending updates until successful acknowledgment.
     # See docs/OCA-DEVIATIONS.md; reassess upstream reconciliation.

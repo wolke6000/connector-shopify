@@ -1,7 +1,7 @@
 # pylint: disable=consider-merging-classes-inherited
 
 from odoo import api, fields, models
-from odoo.exceptions import UserError, ValidationError
+from odoo.exceptions import ValidationError
 
 
 class ShopifyFulfillmentOrder(models.Model):
@@ -75,10 +75,7 @@ class ShopifyFulfillmentOrder(models.Model):
         self.mapped("order_binding_id").action_refresh_fulfillment_orders()
         return True
 
-    # SW-OCA-005: manual mutation must respect the outbound write guard.
     def action_release_hold(self):
-        if any(not binding.instance_id.fulfillment_export_enabled for binding in self):
-            raise UserError(self.env._("Shopify fulfillment export is disabled."))
         for binding in self:
             binding.with_delay(
                 description=self.env._(
@@ -247,10 +244,7 @@ class ShopifyFulfillment(models.Model):
                     )
                 )
 
-    # SW-OCA-005: manual mutation must respect the outbound write guard.
     def action_cancel_shopify(self):
-        if any(not item.instance_id.fulfillment_export_enabled for item in self):
-            raise UserError(self.env._("Shopify fulfillment export is disabled."))
         for fulfillment in self.filtered("shopify_id"):
             fulfillment.with_delay(
                 description=self.env._(
@@ -354,18 +348,6 @@ class ShopifyOrderFulfillmentRelation(models.Model):
 class ShopifyInstanceFulfillmentConfiguration(models.Model):
     _inherit = "shopify.instance"
 
-    # SW-OCA-005: fail-closed Shopify fulfillment mutations (default off).
-    # See docs/OCA-DEVIATIONS.md; inbound validation remains independent.
-    fulfillment_export_enabled = fields.Boolean(
-        string="Export Fulfillments to Shopify",
-        default=False,
-        copy=False,
-        help=(
-            "Create Shopify fulfillments when Odoo outgoing deliveries are "
-            "completed. Disable this when Shopify or an external fulfillment "
-            "provider is authoritative for fulfillment."
-        ),
-    )
     fulfillment_notify_customer = fields.Boolean(
         string="Notify Customer",
         default=True,

@@ -30,7 +30,6 @@ class TestShopifyFulfillmentSync(TransactionCase):
         cls.instance = cls.env["shopify.instance"].create(
             {
                 "name": "Fulfillment Shop",
-                "fulfillment_export_enabled": True,
                 "shop_url": "fulfillment-shop.myshopify.com",
                 "access_token": "test-token",
                 "webhook_secret": "test-secret",
@@ -110,168 +109,6 @@ class TestShopifyFulfillmentSync(TransactionCase):
                 "state": "synced",
             }
         )
-
-    def test_explicitly_enabled_fulfillment_export(self):
-        self.assertTrue(self.instance.fulfillment_export_enabled)
-
-    def test_new_instance_disables_fulfillment_export(self):
-        instance = self.env["shopify.instance"].create(
-            {
-                "name": "Read-only fulfillments",
-                "shop_url": "readonly-fulfillments.myshopify.com",
-                "access_token": "test-token",
-                "webhook_secret": "test-secret",
-            }
-        )
-        self.assertFalse(instance.fulfillment_export_enabled)
-
-    def test_hold_release_action_and_existing_job_are_blocked(self):
-        order = self.env["shopify.fulfillment.order"].create(
-            {
-                "instance_id": self.instance.id,
-                "order_binding_id": self.order_binding.id,
-                "shopify_id": "gid://shopify/FulfillmentOrder/992",
-                "is_held": True,
-            }
-        )
-        self.instance.fulfillment_export_enabled = False
-        with (
-            patch.object(type(order), "with_delay") as delayed,
-            patch.object(type(self.instance), "_shopify_client") as client,
-        ):
-            with self.assertRaises(UserError):
-                order.action_release_hold()
-            self.assertFalse(order._job_release_hold())
-        delayed.assert_not_called()
-        client.assert_not_called()
-
-    def test_cancel_action_and_existing_job_are_blocked(self):
-        fulfillment = self.env["shopify.fulfillment"].create(
-            {
-                "instance_id": self.instance.id,
-                "shopify_id": "gid://shopify/Fulfillment/993",
-                "order_binding_id": self.order_binding.id,
-                "origin": "odoo",
-            }
-        )
-        self.instance.fulfillment_export_enabled = False
-        with (
-            patch.object(type(fulfillment), "with_delay") as delayed,
-            patch.object(type(self.instance), "_shopify_client") as client,
-        ):
-            with self.assertRaises(UserError):
-                fulfillment.action_cancel_shopify()
-            self.assertFalse(fulfillment._job_cancel_shopify())
-        delayed.assert_not_called()
-        client.assert_not_called()
-
-    def test_generic_retry_keeps_failed_outbound_fulfillment_when_disabled(self):
-        # SW-OCA-005: the common retry action must not reset the error or
-        # enqueue a Shopify write after outbound fulfillment is disabled.
-        self.sale.action_confirm()
-        fulfillment = self.env["shopify.fulfillment"].create(
-            {
-                "instance_id": self.instance.id,
-                "order_binding_id": self.order_binding.id,
-                "picking_id": self.sale.picking_ids.id,
-                "origin": "odoo",
-                "state": "error",
-                "error_message": "Old outbound push failed",
-            }
-        )
-        self.instance.fulfillment_export_enabled = False
-        with (
-            patch.object(type(self.order_binding), "with_delay") as delayed,
-            patch.object(type(self.instance), "_shopify_client") as client,
-        ):
-            with self.assertRaisesRegex(UserError, "export is disabled"):
-                fulfillment.action_retry_sync()
-            with self.assertRaisesRegex(UserError, "export is disabled"):
-                fulfillment._shopify_enqueue_fresh_retry()
-
-        self.assertEqual(fulfillment.state, "error")
-        self.assertEqual(fulfillment.error_message, "Old outbound push failed")
-        delayed.assert_not_called()
-        client.assert_not_called()
-
-    def test_missed_fulfillment_is_not_requeued_after_export_disabled(self):
-        # SW-OCA-005: newly added upstream recovery may not bypass the opt-out.
-        self.env["stock.quant"]._update_available_quantity(
-            self.product, self.warehouse.lot_stock_id, 1
-        )
-        self.sale.action_confirm()
-        picking = self.sale.picking_ids
-        picking.action_assign()
-        picking.move_ids.quantity = 1
-        self.instance.fulfillment_export_enabled = False
-        picking.button_validate()
-        self.assertEqual(picking.state, "done")
-        picking.sudo().shopify_push_pending = True
-
-        with patch.object(type(self.order_binding), "with_delay") as delayed:
-            self.order_binding._queue_missed_fulfillment_pushes()
-
-        delayed.assert_not_called()
-        self.assertTrue(picking.shopify_push_pending)
-
-    def test_disabled_export_blocks_tracking_queue_and_queued_update(self):
-        # SW-OCA-005: tracking changes are Shopify mutations as well.
-        self.env["stock.quant"]._update_available_quantity(
-            self.product, self.warehouse.lot_stock_id, 1
-        )
-        self.sale.action_confirm()
-        picking = self.sale.picking_ids
-        picking.action_assign()
-        picking.move_ids.quantity = 1
-        self.instance.fulfillment_export_enabled = False
-        picking.button_validate()
-        self.assertEqual(picking.state, "done")
-        fulfillment = self.env["shopify.fulfillment"].create(
-            {
-                "instance_id": self.instance.id,
-                "order_binding_id": self.order_binding.id,
-                "picking_id": picking.id,
-                "shopify_id": "gid://shopify/Fulfillment/995",
-                "origin": "odoo",
-            }
-        )
-        with (
-            patch.object(type(fulfillment), "with_delay") as delayed,
-            patch.object(type(self.instance), "_shopify_client") as client,
-        ):
-            picking.write({"carrier_tracking_ref": "TRACK-995"})
-            self.assertFalse(fulfillment._job_update_tracking())
-
-        delayed.assert_not_called()
-        client.assert_not_called()
-
-    def test_picking_validation_skips_fulfillment_when_export_disabled(self):
-        self.env["stock.quant"]._update_available_quantity(
-            self.product, self.warehouse.lot_stock_id, 1
-        )
-        self.sale.action_confirm()
-        picking = self.sale.picking_ids
-        picking.action_assign()
-        picking.move_ids.quantity = 1
-        self.instance.fulfillment_export_enabled = False
-
-        with (
-            patch.object(
-                type(self.order_binding),
-                "with_delay",
-                return_value=self.order_binding,
-            ) as with_delay,
-            patch.object(
-                type(self.order_binding),
-                "_job_push_picking_fulfillment",
-                return_value=True,
-            ) as push,
-        ):
-            picking.button_validate()
-
-        self.assertEqual(picking.state, "done")
-        with_delay.assert_not_called()
-        push.assert_not_called()
 
     def test_picking_validation_enqueues_fulfillment_job(self):
         self.env["stock.quant"]._update_available_quantity(
@@ -444,43 +281,10 @@ class TestShopifyFulfillmentSync(TransactionCase):
         self.assertEqual(fulfillment.fulfillment_status, "SUCCESS")
         auto_validate.assert_not_called()
 
-    def test_queued_fulfillment_job_obeys_disabled_export_switch(self):
-        # Use a real completed picking: the old test passed a sale.order ID,
-        # which could short-circuit the job even without its export guard.
-        self.env["stock.quant"]._update_available_quantity(
-            self.product, self.warehouse.lot_stock_id, 1
-        )
-        self.instance.fulfillment_export_enabled = False
-        self.sale.action_confirm()
-        picking = self.sale.picking_ids
-        picking.action_assign()
-        picking.move_ids.quantity = 1
-        picking.button_validate()
-        self.assertEqual(picking.state, "done")
-
-        # A valid job with export enabled must reach the outbound boundary.
-        self.instance.fulfillment_export_enabled = True
-        with patch.object(
-            type(self.order_binding),
-            "_job_refresh_fulfillment_orders",
-            side_effect=RuntimeError("outbound boundary reached"),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "outbound boundary"):
-                self.order_binding._job_push_picking_fulfillment(picking.id)
-
-        self.instance.fulfillment_export_enabled = False
-        with patch.object(
-            type(self.order_binding), "_job_refresh_fulfillment_orders"
-        ) as refresh:
-            result = self.order_binding._job_push_picking_fulfillment(picking.id)
-        self.assertFalse(result)
-        refresh.assert_not_called()
-
     def test_replayed_external_fulfillment_never_revalidates_a_picking(self):
         self.env["stock.quant"]._update_available_quantity(
             self.product, self.warehouse.lot_stock_id, 1
         )
-        self.instance.fulfillment_export_enabled = False
         self.sale.action_confirm()
         picking = self.sale.picking_ids
         picking.action_assign()
