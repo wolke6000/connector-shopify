@@ -85,6 +85,24 @@ Current reviewed source/test baseline: `38a576c5`; the pre-commit and Odoo/OCB w
 succeeded. This is source-merge evidence, not production deployment approval.
 Independent human review and explicit merge approval remain required.
 
+## OCA sync 2026-12-13 (`a03121d`)
+
+- Integration branch `claude/oca-sync-20261213` merges OCA `19.0` up to `a03121d`: five
+  functional commits (`b416dfc`, `5ac2f78`, `888ee3a`, `8e2a24e`, `0c2d3e6`) plus
+  translations and the 19.0.1.8.1 version bump. One test-only conflict in
+  `tests/test_fulfillment_sync.py`; both sides kept.
+- `888ee3a` is the 19.0 cherry-pick of the OCA 18.0 inventory double-count fix (PR #67).
+  It adds `shopify.inventory.state.last_shopify_on_hand` and `shopify_snapshot_at` and
+  records fulfilled units. **SW-OCA-011 stays a separate gate:** the fork's
+  `inventory_import_enabled` check still returns before the new logic runs, and enabling
+  import still needs the scenario tests in `docs/INVENTORY-IMPORT-SAFETY-GATE.md`.
+- Isolated Odoo 19.0 run (official `odoo:19.0` image, 2026-12-03 build, `queue_job` at
+  the production pin, `--with-demo`): 390 tests in the connector modules and
+  `switchology_shopify`, 0 failed (19.0 baseline: 368, 0 failed). With `mrp`: 351 tests
+  in `shopify_connector` and `switchology_shopify`, 0 failed. Upgrade of a 19.0 database
+  from 19.0.1.7.0 to 19.0.1.8.1 succeeded and created both new columns.
+- No production pin, production database or live Shopify configuration changed.
+
 ## Source integration outcome (2026-11-20)
 
 - Real two-parent merge commit `a6293a1974a3db62a74023b5b91930aca8f50155`. OCA

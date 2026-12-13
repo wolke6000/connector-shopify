@@ -5,6 +5,11 @@
 [PR #67](https://github.com/OCA/connector-shopify/pull/67), merged to **18.0** on
 2026-11-19, **not** verified in the 19.0 integration branch.
 
+**Update 2026-12-13:** OCA ported the fix to 19.0 as `888ee3a` ("a Shopify sale
+delivered from Odoo is taken out of stock once"). Branch `claude/oca-sync-20261213`
+integrates it. This does not approve inventory import: the scenarios below still have to
+pass first.
+
 ## Why import needs a separate approval
 
 The currently integrated OCA 19.0
@@ -74,6 +79,21 @@ processing. A failure in any of these cases blocks approval.
 - [ ] Prove idempotency for fulfillment, retries, delayed webhooks and order
       reservations; validate `on_hand` and `available` semantics.
 - [ ] Approve a dedicated rollout/rollback independently of PR #17.
+- [ ] Review findings on OCA `888ee3a` (PR #22 review, 2026-12-13), each with a
+      red-before/green-after test, fixed upstream if possible:
+  - [ ] A push whose response was lost and that `_recover_unconfirmed_push` binds is not
+        taken out of the recorded on-hand stock (`_record_fulfilled_quantities` runs
+        only in the normal push and webhook paths). The later echo webhook sees the
+        binding as already fulfilled and skips it too.
+  - [ ] A fulfillment imported after the inventory webhook gave up waiting
+        (`FULFILLMENT_WAIT`) is subtracted from a snapshot that already contains it, and
+        the next webhook would add the units back to Odoo.
+  - [ ] `_odoo_on_hand_quantity` uses `int(qty_available)` instead of
+        `quantity_for_basis(..., "qty_available")`: wrong for negative fractions and
+        float noise on the first webhook without a snapshot.
+  - Checked and not a defect: the reconcile push updates the snapshot by
+    `desired - compared`. The snapshot is Shopify `on_hand`, which moves by the same
+    amount as `available`; a pending Shopify change stays in the next webhook's delta.
 
 This gate **does not block source merge if import is demonstrably disabled** and no
 deployment accidentally changes the disabled setting. It **does block enabling inventory
