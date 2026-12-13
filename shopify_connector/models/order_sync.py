@@ -198,8 +198,8 @@ class ShopifyInstanceOrderSync(models.Model):
                 ):
                     del pending[binding.shopify_id]
 
-        count = self._queue_drift_order_imports(
-            [{"id": gid, "name": names.get(gid, gid)} for gid in pending]
+        count = self._queue_order_imports(
+            [{"id": gid, "name": names.get(gid, gid)} for gid in pending], since
         )
         self.write(
             {
@@ -220,17 +220,6 @@ class ShopifyInstanceOrderSync(models.Model):
                 record=self,
             )
         return count
-
-    def _queue_drift_order_imports(self, orders):
-        """SW-OCA-003: queue order imports only; drafts are not reconciled."""
-        for order in orders:
-            self.env["shopify.order"].with_delay(
-                description=self.env._(
-                    "Import Shopify order %s", (order.get("name") or order["id"])
-                ),
-                identity_key=f"shopify.order.import.{self.id}.{order['id']}",
-            )._job_import_order_from_api(self.id, order["id"])
-        return len(orders)
 
     def _orders_not_imported_yet(self, orders):
         imported = {

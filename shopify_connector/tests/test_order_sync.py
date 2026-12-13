@@ -1415,7 +1415,12 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(refund.move_id.state, "posted")
 
     def test_updated_order_drift_pages_and_advances_cursor(self):
-        self.instance.write({"order_drift_since": datetime(2026, 10, 1, 8)})
+        self.instance.write(
+            {
+                "order_drift_since": datetime(2026, 10, 1, 8),
+                "draft_order_import_enabled": False,
+            }
+        )
         client = Mock()
         client.execute.side_effect = [
             {
@@ -1542,6 +1547,30 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         with trap_jobs() as trap:
             self.env["shopify.instance"]._cron_reconcile_orders()
         trap.assert_jobs_count(1, only=self.instance._job_sync_updated_orders)
+
+    def test_order_drift_also_imports_updated_draft_orders(self):
+        self.instance.write(
+            {
+                "order_drift_since": datetime(2026, 10, 1, 8, 0),
+                "draft_order_import_enabled": True,
+            }
+        )
+        client = Mock()
+        client.execute.side_effect = [
+            {"orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+            {"draftOrders": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+        ]
+
+        with (
+            freeze_time("2026-11-02 09:00:00"),
+            patch.object(type(self.instance), "_shopify_client", return_value=client),
+        ):
+            self.instance._job_sync_updated_orders()
+
+        self.assertEqual(
+            client.execute.call_args_list[1].args[1]["query"],
+            "updated_at:>=2026-10-01",
+        )
 
     def test_drift_search_converts_timezone_to_utc(self):
         # Preserve upstream query semantics independently of the ledger.
