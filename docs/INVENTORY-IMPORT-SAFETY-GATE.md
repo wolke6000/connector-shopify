@@ -5,6 +5,11 @@
 [PR #67](https://github.com/OCA/connector-shopify/pull/67), merged to **18.0** on
 2026-11-19, **not** verified in the 19.0 integration branch.
 
+**Update 2026-12-13:** OCA ported the fix to 19.0 as `888ee3a` ("a Shopify sale
+delivered from Odoo is taken out of stock once"). Branch `claude/oca-sync-20261213`
+integrates it. This does not approve inventory import: the scenarios below still have to
+pass first.
+
 ## Why import needs a separate approval
 
 The currently integrated OCA 19.0
