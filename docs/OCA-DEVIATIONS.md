@@ -112,6 +112,15 @@ unused `currentTotalAdditionalFeesSet` order field, a dead assignment in
 `_mapped_taxes`, and text-only differences (log message, field help, method order,
 removed OCA comments).
 
+**Rollout in two releases.** Removing the field definitions and the add-on views in one
+upgrade fails: while `shopify_connector` loads, the stored fork views still name
+`auto_confirm_order_date_from` and the add-on that now defines it is not loaded yet.
+Release 1 therefore keeps the three fields, without logic or views, in
+`models/switchology_transition.py`. Release 2 deletes that file. Rehearsed on a
+synthetic 19.0 database from the production pin `24ad663`: `-u shopify_connector` for
+release 1 and then release 2 both exit 0, upgrade `switchology_shopify` with it, and
+keep the values of all moved fields.
+
 **Tests.** The connector modules' own tests expect OCA defaults and run in a database
 **without** `switchology_shopify` (as in this repository's CI). With the add-on
 installed, OCA tests that export products or fulfillments, or import orders without
