@@ -1274,139 +1274,134 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(refund.move_id.move_type, "out_refund")
         self.assertEqual(refund.move_id.state, "posted")
 
-    def test_updated_order_drift_pages_and_advances_cursor(self):
+    def _updated_orders_page(self, numbers, cursor=None):
+        return {
+            "orders": {
+                "nodes": [
+                    {
+                        "id": f"gid://shopify/Order/{number}",
+                        "name": f"#{number}",
+                        "updatedAt": "2026-11-01T10:00:00Z",
+                    }
+                    for number in numbers
+                ],
+                "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor},
+            }
+        }
+
+    def test_order_drift_imports_orders_updated_since_the_last_run(self):
         self.instance.write(
             {
-                "order_drift_since": datetime(2026, 10, 1, 8),
+                "order_drift_since": datetime(2026, 10, 1, 8, 0),
                 "draft_order_import_enabled": False,
             }
         )
         client = Mock()
         client.execute.side_effect = [
-            {
-                "orders": {
-                    "nodes": [
-                        {
-                            "id": "gid://shopify/Order/101",
-                            "name": "#101",
-                            "createdAt": "2026-10-10T10:00:00Z",
-                            "updatedAt": "2026-10-10T10:00:00Z",
-                        }
-                    ],
-                    "pageInfo": {"hasNextPage": True, "endCursor": "next"},
-                }
-            },
-            {
-                "orders": {
-                    "nodes": [
-                        {
-                            "id": "gid://shopify/Order/102",
-                            "name": "#102",
-                            "createdAt": "2026-10-10T10:00:00Z",
-                            "updatedAt": "2026-10-10T10:00:00Z",
-                        }
-                    ],
-                    "pageInfo": {"hasNextPage": False},
-                }
-            },
+            self._updated_orders_page([1001], cursor="page-2"),
+            self._updated_orders_page([1002]),
         ]
+
         with (
             freeze_time("2026-11-02 09:00:00"),
             trap_jobs() as trap,
             patch.object(type(self.instance), "_shopify_client", return_value=client),
         ):
-            count = self.instance._job_sync_updated_orders()
-        self.assertEqual(count, 2)
+            queued = self.instance._job_sync_updated_orders()
+
+        self.assertEqual(queued, 2)
         search = "updated_at:>='2026-10-01T07:00:00Z'"
         self.assertEqual(
             [call.args[1] for call in client.execute.call_args_list],
-            [{"after": None, "query": search}, {"after": "next", "query": search}],
+            [
+                {"after": None, "query": search},
+                {"after": "page-2", "query": search},
+            ],
         )
         trap.assert_jobs_count(2, only=self.order_model._job_import_order_from_api)
-        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9))
+        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9, 0))
 
-    def test_updated_order_drift_skips_current_bindings(self):
+    def test_order_drift_skips_orders_already_imported_in_that_version(self):
+        self.instance.write(
+            {
+                "order_drift_since": datetime(2026, 10, 1, 8, 0),
+                "draft_order_import_enabled": False,
+            }
+        )
         self.order_model.create(
             {
                 "instance_id": self.instance.id,
-                "shopify_id": "gid://shopify/Order/101",
-                "order_name": "#101",
-                "external_updated_at": datetime(2026, 11, 1, 10),
+                "shopify_id": "gid://shopify/Order/1001",
+                "order_name": "#1001",
+                "external_updated_at": datetime(2026, 11, 1, 10, 0),
                 "state": "synced",
             }
         )
         client = Mock()
-        client.execute.return_value = {
-            "orders": {
-                "nodes": [
-                    {
-                        "id": "gid://shopify/Order/101",
-                        "name": "#101",
-                        "updatedAt": "2026-10-10T10:00:00Z",
-                    },
-                    {
-                        "id": "gid://shopify/Order/102",
-                        "name": "#102",
-                        "createdAt": "2026-11-02T10:00:00Z",
-                        "updatedAt": "2026-11-02T10:00:00Z",
-                    },
-                ],
-                "pageInfo": {"hasNextPage": False},
-            }
-        }
+        client.execute.return_value = self._updated_orders_page([1001, 1002])
+
         with (
             trap_jobs() as trap,
             patch.object(type(self.instance), "_shopify_client", return_value=client),
         ):
-            count = self.instance._job_sync_updated_orders()
-        self.assertEqual(count, 1)
+            queued = self.instance._job_sync_updated_orders()
+
+        self.assertEqual(queued, 1)
         trap.assert_enqueued_job(
             self.order_model._job_import_order_from_api,
-            args=(self.instance.id, "gid://shopify/Order/102"),
+            args=(self.instance.id, "gid://shopify/Order/1002"),
         )
 
-    def test_updated_order_drift_does_not_advance_on_api_error(self):
-        original = datetime(2026, 10, 1, 8)
-        self.instance.write({"order_drift_since": original})
+    def test_order_drift_starts_two_days_back_on_its_first_run(self):
+        self.instance.write(
+            {"order_drift_since": False, "draft_order_import_enabled": False}
+        )
         client = Mock()
-        client.execute.side_effect = ShopifyError("Shopify unavailable")
+        client.execute.return_value = self._updated_orders_page([])
+
+        with (
+            freeze_time("2026-11-02 09:00:00"),
+            patch.object(type(self.instance), "_shopify_client", return_value=client),
+        ):
+            queued = self.instance._job_sync_updated_orders()
+
+        self.assertEqual(queued, 0)
+        self.assertEqual(
+            client.execute.call_args.args[1]["query"],
+            "updated_at:>='2026-10-31T08:00:00Z'",
+        )
+        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9, 0))
+
+    def test_order_drift_keeps_its_date_when_shopify_fails(self):
+        since = datetime(2026, 10, 1, 8, 0)
+        self.instance.write(
+            {"order_drift_since": since, "draft_order_import_enabled": False}
+        )
+        client = Mock()
+        client.execute.side_effect = ShopifyError("Shopify is unavailable.")
+
         with (
             patch.object(type(self.instance), "_shopify_client", return_value=client),
             self.assertRaises(ShopifyError),
         ):
             self.instance._job_sync_updated_orders()
-        self.assertEqual(self.instance.order_drift_since, original)
 
-    def test_drift_first_run_scans_two_days_with_overlap(self):
-        # SW-OCA-003: preserve the upstream initial window, plus a one-hour
-        # overlap; the pending ledger makes subsequent retries durable.
-        self.instance.write(
-            {
-                "order_drift_since": False,
-                "order_drift_pending": {},
-                "draft_order_import_enabled": False,
-            }
-        )
-        client = Mock()
-        client.execute.return_value = {
-            "orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}
-        }
-        with (
-            freeze_time("2026-11-02 09:00:00"),
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 0)
-        self.assertEqual(
-            client.execute.call_args.args[1]["query"],
-            "updated_at:>='2026-10-31T08:00:00Z'",
-        )
-        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9))
+        self.assertEqual(self.instance.order_drift_since, since)
 
-    def test_drift_cron_queues_reconciliation(self):
-        # SW-OCA-003: normal scheduling must keep using the pending ledger.
+    def test_order_drift_cron_queues_the_updated_orders_sync(self):
         with trap_jobs() as trap:
             self.env["shopify.instance"]._cron_reconcile_orders()
+
         trap.assert_jobs_count(1, only=self.instance._job_sync_updated_orders)
+
+    def test_order_drift_search_converts_to_utc(self):
+        since = datetime(
+            2026, 11, 2, 10, 30, 15, 500, tzinfo=timezone(timedelta(hours=1))
+        )
+
+        self.assertEqual(
+            orders_updated_search(since), "updated_at:>='2026-11-02T09:30:15Z'"
+        )
 
     def test_order_drift_also_imports_updated_draft_orders(self):
         self.instance.write(
@@ -1417,7 +1412,7 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         )
         client = Mock()
         client.execute.side_effect = [
-            {"orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+            self._updated_orders_page([]),
             {"draftOrders": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
         ]
 
@@ -1430,16 +1425,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(
             client.execute.call_args_list[1].args[1]["query"],
             "updated_at:>=2026-10-01",
-        )
-
-    def test_drift_search_converts_timezone_to_utc(self):
-        # Preserve upstream query semantics independently of the ledger.
-        since = datetime(
-            2026, 11, 2, 10, 30, 15, 500, tzinfo=timezone(timedelta(hours=1))
-        )
-        self.assertEqual(
-            orders_updated_search(since),
-            "updated_at:>='2026-11-02T09:30:15Z'",
         )
 
     def test_order_queries_request_full_upstream_addresses(self):
@@ -1561,72 +1546,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertTrue(self.order_model._job_import_order(self.instance.id, payload))
         self.assertEqual(order.state, "cancel")
         self.assertEqual(order.order_line.product_uom_qty, 1)
-
-    def test_drift_pending_survives_failed_and_never_executed_child_jobs(self):
-        gid = "gid://shopify/Order/501"
-        stamp = "2026-10-25T10:00:00Z"
-        self.instance.order_drift_since = datetime(2026, 10, 1, 8)
-        client = Mock()
-        client.execute.return_value = {
-            "orders": {
-                "nodes": [
-                    {
-                        "id": gid,
-                        "name": "#501",
-                        "createdAt": "2026-01-10T10:00:00Z",
-                        "updatedAt": stamp,
-                    }
-                ],
-                "pageInfo": {"hasNextPage": False},
-            }
-        }
-        with (
-            freeze_time("2026-11-02 09:00:00"),
-            trap_jobs() as trap,
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 1)
-        trap.assert_enqueued_job(
-            self.order_model._job_import_order_from_api,
-            args=(self.instance.id, gid),
-        )
-        self.assertIn(gid, self.instance.order_drift_pending)
-
-        # The child returns False after persisting an error binding. Its
-        # update is older than the next daily scan's one-hour overlap.
-        bad = self._payload(order_id=501, total="10.02", updatedAt=stamp)
-        self.assertFalse(self.order_model._job_import_order(self.instance.id, bad))
-        binding = self.order_model.search(
-            [("instance_id", "=", self.instance.id), ("shopify_id", "=", gid)]
-        )
-        self.assertEqual(binding.state, "error")
-        client.execute.return_value = {
-            "orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}
-        }
-        with (
-            freeze_time("2026-11-05 09:00:00"),
-            trap_jobs() as trap,
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 1)
-        trap.assert_enqueued_job(
-            self.order_model._job_import_order_from_api,
-            args=(self.instance.id, gid),
-        )
-        self.assertIn(gid, self.instance.order_drift_pending)
-
-        # A repaired import acknowledges the version on the following scan.
-        corrected = self._payload(order_id=501, updatedAt=stamp)
-        self.assertTrue(self.order_model._job_import_order(self.instance.id, corrected))
-        self.assertEqual(binding.state, "synced")
-        with (
-            freeze_time("2026-11-06 09:00:00"),
-            trap_jobs() as trap,
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 0)
-        self.assertFalse(self.instance.order_drift_pending)
-        trap.assert_jobs_count(0)
 
     def test_fixed_discount_over_several_units_matches_shopify_total(self):
         payload = self._payload(order_id=30, quantity=3, total="20.00")

@@ -553,18 +553,6 @@ class ShopifyInstanceOrderConfig(models.Model):
         "since this date, then moves it to the start of the run. Set an earlier "
         "date to import older updated orders on the next run.",
     )
-    # SW-OCA-003: persisted pending updates until successful acknowledgment.
-    # See docs/OCA-DEVIATIONS.md; reassess upstream reconciliation.
-    order_drift_pending = fields.Json(
-        string="Unacknowledged Shopify Order Updates",
-        default=dict,
-        copy=False,
-        help=(
-            "Durable Shopify order GIDs and update timestamps not yet confirmed "
-            "as imported. The daily reconciliation retries these even if the "
-            "updated-at search window has moved past them."
-        ),
-    )
     order_binding_ids = fields.One2many("shopify.order", "instance_id", string="Orders")
     tax_mapping_ids = fields.One2many(
         "shopify.tax.mapping", "instance_id", string="Tax Mappings"
