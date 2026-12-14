@@ -52,7 +52,6 @@ ORDER_FIELDS = f"""
     currentShippingPriceSet {{ {MONEY_FIELDS} }}
     currentTotalTaxSet {{ {MONEY_FIELDS} }}
     currentTotalDutiesSet {{ {MONEY_FIELDS} }}
-    currentTotalAdditionalFeesSet {{ {MONEY_FIELDS} }}
     currentTotalPriceSet {{ {MONEY_FIELDS} }}
     risk {{
       assessments {{ riskLevel }}

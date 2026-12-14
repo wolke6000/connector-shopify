@@ -11,6 +11,7 @@ from odoo import api, fields, models
 from odoo.exceptions import UserError
 from odoo.fields import Command
 from odoo.service.model import PG_CONCURRENCY_EXCEPTIONS_TO_RETRY
+from odoo.tools import escape_psql
 
 from odoo.addons.queue_job.exception import RetryableJobError
 
@@ -25,6 +26,7 @@ from ..graphql.order import (
     orders_updated_search,
 )
 from ..lib.bulk import ShopifyBulkRunner
+from ..lib.client import ShopifyError
 from ..lib.order import (
     apply_draft_order_discount,
     decimal_amount,
@@ -121,9 +123,28 @@ class ShopifyInstanceOrderSync(models.Model):
                 entity="drift_orders",
                 direction="import",
                 level="info",
-                message=self.env._("Updated Shopify orders reconciliation queued."),
+                message=self.env._(
+                    "Order drift reconciliation queued for the orders updated "
+                    "since the last run."
+                ),
                 record=instance,
             )
+
+    def _job_fetch_orders_bulk(self, date_from=False, date_to=False):
+        self = self.sudo()
+        self.ensure_one()
+        if not self.active:
+            return 0
+        records = ShopifyBulkRunner(self._shopify_client()).run(
+            orders_bulk_query(date_from, date_to)
+        )
+        orders = [
+            row
+            for row in records
+            if not row.get("__parentId")
+            and str(row.get("id") or "").startswith("gid://shopify/Order/")
+        ]
+        return self._queue_order_imports(orders, date_from, date_to)
 
     # SW-OCA-003: durable drift ledger pending upstream equivalence review.
     # See docs/OCA-DEVIATIONS.md.
@@ -147,11 +168,7 @@ class ShopifyInstanceOrderSync(models.Model):
         # transaction that enqueues the imports. An import returning False,
         # failing, or never running must not lose its coverage when the cursor
         # advances past that Shopify update.
-        orders = self._orders_not_imported_yet(
-            self._orders_eligible_for_automatic_import(
-                self._fetch_updated_orders(since)
-            )
-        )
+        orders = self._orders_not_imported_yet(self._fetch_updated_orders(since))
         pending = dict(self.order_drift_pending or {})
         names = {}
         for order in orders:
@@ -182,7 +199,7 @@ class ShopifyInstanceOrderSync(models.Model):
                     del pending[binding.shopify_id]
 
         count = self._queue_order_imports(
-            [{"id": gid, "name": names.get(gid, gid)} for gid in pending]
+            [{"id": gid, "name": names.get(gid, gid)} for gid in pending], since
         )
         self.write(
             {
@@ -203,35 +220,6 @@ class ShopifyInstanceOrderSync(models.Model):
                 record=self,
             )
         return count
-
-    def _orders_eligible_for_automatic_import(self, orders):
-        """Allow existing synced bindings and new orders created after cutover."""
-        synced_ids = set(
-            self.env["shopify.order"]
-            .search(
-                [
-                    ("instance_id", "=", self.id),
-                    ("shopify_id", "in", [order["id"] for order in orders]),
-                    "|",
-                    ("state", "=", "synced"),
-                    "&",
-                    ("odoo_id", "!=", False),
-                    ("payload_digest", "!=", False),
-                ]
-            )
-            .mapped("shopify_id")
-        )
-        cutoff = self.order_import_date_from
-        return [
-            order
-            for order in orders
-            if order["id"] in synced_ids
-            or (
-                cutoff
-                and (created := _utc_datetime(order.get("createdAt")))
-                and created.date() >= cutoff
-            )
-        ]
 
     def _orders_not_imported_yet(self, orders):
         imported = {
@@ -271,36 +259,42 @@ class ShopifyInstanceOrderSync(models.Model):
                     self.env._("Shopify returned an invalid order page cursor.")
                 )
 
-    def _queue_order_imports(self, orders):
-        """Enqueue updated-order imports with the same deduplication key as bulk."""
+    def _queue_order_imports(self, orders, date_from=False, date_to=False):
+        draft_count = 0
+        if self.draft_order_import_enabled:
+            try:
+                draft_count = self._queue_draft_orders(date_from, date_to)
+            except ShopifyError as exc:
+                self._write_log(
+                    entity="order",
+                    direction="import",
+                    level="error",
+                    message=self.env._(
+                        "Shopify draft orders could not be fetched, so only orders "
+                        "are queued: %s",
+                        exc,
+                    ),
+                    record=self,
+                )
         for order in orders:
             self.env["shopify.order"].with_delay(
                 description=self.env._(
-                    "Import Shopify order %s", order.get("name") or order["id"]
+                    "Import Shopify order %s", (order.get("name") or order["id"])
                 ),
                 identity_key=f"shopify.order.import.{self.id}.{order['id']}",
             )._job_import_order_from_api(self.id, order["id"])
-        return len(orders)
-
-    def _job_fetch_orders_bulk(self, date_from=False, date_to=False):
-        self = self.sudo()
-        self.ensure_one()
-        if not self.active:
-            return 0
-        records = ShopifyBulkRunner(self._shopify_client()).run(
-            orders_bulk_query(date_from, date_to)
+        self._write_log(
+            entity="order",
+            direction="import",
+            level="info",
+            message=self.env._(
+                "%(orders)s orders and %(drafts)s draft orders queued for import.",
+                orders=len(orders),
+                drafts=draft_count,
+            ),
+            record=self,
         )
-        orders = [
-            row
-            for row in records
-            if not row.get("__parentId")
-            and str(row.get("id") or "").startswith("gid://shopify/Order/")
-        ]
-        count = self._queue_order_imports(orders)
-        if self.draft_order_import_enabled:
-            # SW-OCA-003: queue drafts on bulk import, never from drift.
-            count += self._queue_draft_orders(date_from, date_to)
-        return count
+        return len(orders) + draft_count
 
     def _queue_draft_orders(self, date_from=False, date_to=False):
         query_terms = []
@@ -536,20 +530,6 @@ class ShopifyOrderSync(models.Model):
             ],
             limit=1,
         )
-        # SW-OCA-001: block historical reimport after the one-off cleanup.
-        # See docs/OCA-DEVIATIONS.md.
-        # Unknown historical orders and bindings that never synchronized
-        # successfully must not be created or retried automatically.
-        # A persisted Odoo order plus success digest permits recovery after
-        # a temporary import error, without reviving deleted historical orders.
-        # This shared job is invoked by webhook, bulk and drift imports.
-        previously_synced = bool(binding and binding.odoo_id and binding.payload_digest)
-        cutoff = instance.order_import_date_from
-        created_at = _utc_datetime(order_data.get("created_at"))
-        if not (binding and (binding.state == "synced" or previously_synced)) and (
-            not cutoff or not created_at or created_at.date() < cutoff
-        ):
-            return False
         if binding and binding.payload_digest == digest and binding.state == "synced":
             return binding.id
         draft_link_missing = (
@@ -684,8 +664,8 @@ class ShopifyOrderSync(models.Model):
         )
         return binding.id
 
-    # Historical cutoffs, address fallback and confirmed-line safety are coupled.
-    # Keep the exception local until these concerns are split with regression tests.
+    # SW-OCA-007: address fallback and confirmed-order address checks add
+    # branches. Keep the exception local until they are split out upstream.
     def _build_order(self, binding, instance, order_data):  # noqa: C901
         sale_order = binding.odoo_id
         takes_shopify_name = instance.order_use_shopify_name and not sale_order
@@ -876,10 +856,29 @@ class ShopifyOrderSync(models.Model):
         )
 
     def _order_address_partner(self, partner, address, address_type):
+        """Return the contact of a Shopify order address.
+
+        An existing contact of the customer with the same address is reused;
+        otherwise a delivery or invoice contact is created under the customer.
+        Without an address the customer itself is used.
+        """
         if not self._has_order_address_details(address):
             return partner
         values = self._order_address_values(partner, address, address_type)
-        for candidate in partner | partner.child_ids:
+        # A shared guest customer can collect many contacts, so let the
+        # database narrow them down before the exact comparison.
+        domain = [
+            "|",
+            ("id", "=", partner.id),
+            ("parent_id", "=", partner.id),
+            ("country_id", "=", values["country_id"]),
+        ]
+        for field in ("street", "city", "zip"):
+            if values[field] and values[field].strip():
+                domain.append((field, "ilike", escape_psql(values[field].strip())))
+        candidates = self.env["res.partner"].search(domain)
+        # Prefer the customer itself, as before.
+        for candidate in (candidates & partner) | (candidates - partner):
             if self._is_same_order_address(candidate, values):
                 return candidate
         return (
@@ -1657,7 +1656,6 @@ class ShopifyOrderSync(models.Model):
                     self.env._("Configure the Shopify gift-card liability product.")
                 )
             return instance.gift_card_product_id
-
         variant = self.env["shopify.product.variant"].search(
             [
                 ("instance_id", "=", instance.id),
@@ -1668,42 +1666,11 @@ class ShopifyOrderSync(models.Model):
 
         if variant:
             return variant.odoo_id
-
-        # Fallback for old Shopify order lines where the current
-        # Shopify variant ID no longer exists, but the SKU is preserved.
-        if not line_data["variant_id"] and line_data["sku"]:
-            products = (
-                self.env["product.product"]
-                .with_context(active_test=False)
-                .search(
-                    [
-                        ("default_code", "=", line_data["sku"]),
-                    ]
-                )
-            )
-
-            if len(products) == 1:
-                return products
-
-        if (
-            not line_data["variant_id"]
-            and not line_data["product_id"]
-            and not line_data["sku"]
-        ):
-            product = (
-                self.env["product.product"]
-                .with_context(active_test=False)
-                .search([("default_code", "=", "SHOPIFY-LEGACY-CUSTOM")], limit=1)
-            )
-            if product:
-                return product
-
         if (
             instance.unknown_product_policy == "placeholder"
             and instance.placeholder_product_id
         ):
             return instance.placeholder_product_id
-
         raise ShopifyOrderImportError(
             self.env._(
                 "No product binding exists for Shopify variant %(variant)s "
@@ -1727,7 +1694,6 @@ class ShopifyOrderSync(models.Model):
             )
             if decimal_amount(selected_tax["amount"]) == 0:
                 continue
-            rate = format(decimal_amount(line["rate"]).normalize(), "f")
             line_country = country
             if line.get("country_code"):
                 line_country = self.env["res.country"].search(
@@ -1828,14 +1794,6 @@ class ShopifyOrderSync(models.Model):
                     ),
                 )
 
-    # SW-OCA-002: independent historical auto-confirm cutoff.
-    # See docs/OCA-DEVIATIONS.md.
-    def _is_after_confirmation_cutoff(self, instance, order_data):
-        """Protect all automatic confirmation paths, not only payment status."""
-        cutoff = instance.auto_confirm_order_date_from
-        created_at = _utc_datetime(order_data["created_at"])
-        return not cutoff or bool(created_at and created_at >= cutoff)
-
     def _should_confirm_shopify_order(self, instance, order_data, sale_order):
         eligible = (
             order_data["financial_status"] == "PAID" and instance.auto_confirm_paid
@@ -1843,12 +1801,10 @@ class ShopifyOrderSync(models.Model):
             order_data["financial_status"] == "PARTIALLY_PAID"
             and instance.auto_confirm_partially_paid
         )
-        after_cutover = self._is_after_confirmation_cutoff(instance, order_data)
         return (
             not order_data["is_draft"]
             and instance.order_confirmation_policy == "auto"
             and eligible
-            and after_cutover
             and sale_order.state in ("draft", "sent")
         )
 
@@ -1885,8 +1841,6 @@ class ShopifyOrderSync(models.Model):
         if not should_invoice or sale_order.state == "cancel":
             return
         if sale_order.state in ("draft", "sent"):
-            if not self._is_after_confirmation_cutoff(instance, order_data):
-                return
             sale_order.action_confirm()
             if sale_order.shopify_risk_hold:
                 sale_order.picking_ids.write({"shopify_risk_hold": True})

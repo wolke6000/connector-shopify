@@ -85,6 +85,48 @@ Current reviewed source/test baseline: `38a576c5`; the pre-commit and Odoo/OCB w
 succeeded. This is source-merge evidence, not production deployment approval.
 Independent human review and explicit merge approval remain required.
 
+## Extraction to `switchology_shopify` (2026-12-13)
+
+Goal: the fork keeps only what cannot live in an add-on yet. Switchology policies that
+can be expressed as method overrides moved to the add-on `switchology_shopify` in
+`wolke6000/odoo-switchology` (`addons/switchology_shopify`). Their fields keep their
+names and columns, so the values survive the upgrade when both modules are upgraded
+together.
+
+| ID                                       | Now                                                                                                                                                                                                                       |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SW-OCA-001                               | **Add-on.** Pre-check in `shopify.order._job_import_order`; drift filter on `shopify.instance._fetch_updated_orders`. The fork keeps `createdAt` in `ORDERS_UPDATED_QUERY`, which the drift filter needs.                 |
+| SW-OCA-002                               | **Add-on.** Field `auto_confirm_order_date_from`; overrides of `_should_confirm_shopify_order`, `_apply_invoice_and_payments` and `shopify.fulfillment._confirm_external_order`.                                          |
+| SW-OCA-004                               | **Add-on.** Field `product_export_enabled`; guards on `_enqueue_product_export`, `_job_export_product` and the export wizard.                                                                                             |
+| SW-OCA-005                               | **Add-on.** Field `fulfillment_export_enabled`; guards at enqueue, job execution and retry, and on `stock.picking._action_done` and tracking updates.                                                                     |
+| SW-OCA-009 (legacy SKU and custom lines) | **Add-on.** Override of `_line_product`.                                                                                                                                                                                  |
+| SW-OCA-011                               | **Add-on.** `inventory_import_enabled` with `copy=False`; onboarding refuses `bidirectional`. OCA itself now has the import switch, default off.                                                                          |
+| SW-OCA-003                               | **Fork.** Durable `order_drift_pending` ledger inside `_job_sync_updated_orders`. Since 2026-12-13 (Wolfgang's decision) the drift queues updated draft orders again through OCA's `_queue_order_imports`, like upstream. |
+| SW-OCA-006, SW-OCA-007                   | **Fork.** Confirmed-order auxiliary lines and address protection sit inside `_apply_lines` and `_build_order`. The address search uses OCA's narrowed candidate query again.                                              |
+| SW-OCA-009 (duties, rounding, zero tax)  | **Fork.** Needs `currentTotalDutiesSet` in the order query and the normalized `duties_total`, which an add-on cannot add cleanly.                                                                                         |
+| Fulfillment F01/F02, `line_item_id`      | **Fork.** Generic bug fixes in the inbound fulfillment import; upstream candidates (OCA contributions only on explicit request).                                                                                          |
+
+Removed without replacement: the unused `fulfillments` field on fulfillment orders in
+`graphql/fulfillment.py` (its consumer was replaced by OCA's order-level import), the
+unused `currentTotalAdditionalFeesSet` order field, a dead assignment in
+`_mapped_taxes`, and text-only differences (log message, field help, method order,
+removed OCA comments).
+
+**Rollout in two releases.** Removing the field definitions and the add-on views in one
+upgrade fails: while `shopify_connector` loads, the stored fork views still name
+`auto_confirm_order_date_from` and the add-on that now defines it is not loaded yet.
+Release 1 therefore keeps the three fields, without logic or views, in
+`models/switchology_transition.py`. Release 2 deletes that file. Rehearsed on a
+synthetic 19.0 database from the production pin `24ad663`: `-u shopify_connector` for
+release 1 and then release 2 both exit 0, upgrade `switchology_shopify` with it, and
+keep the values of all moved fields.
+
+**Tests.** The connector modules' own tests expect OCA defaults and run in a database
+**without** `switchology_shopify` (as in this repository's CI). With the add-on
+installed, OCA tests that export products or fulfillments, or import orders without
+`order_import_date_from`, fail by design. The moved regression tests live in
+`addons/switchology_shopify/tests`.
+
 ## OCA sync 2026-12-13 (`a03121d`)
 
 - Integration branch `claude/oca-sync-20261213` merges OCA `19.0` up to `a03121d`: five

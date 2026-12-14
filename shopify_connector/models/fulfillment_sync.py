@@ -95,7 +95,6 @@ class ShopifyOrderFulfillmentSync(models.Model):
             binding._queue_missed_fulfillment_pushes()
         return result
 
-    # SW-OCA-005: no late fulfillment enqueue without explicit export opt-in.
     def _queue_missed_fulfillment_pushes(self):
         """Queue the push of done deliveries that were never sent to Shopify.
 
@@ -109,11 +108,7 @@ class ShopifyOrderFulfillmentSync(models.Model):
         fulfilled in Shopify.
         """
         self.ensure_one()
-        if (
-            self.env.context.get("skip_shopify_fulfillment_push")
-            or not self.instance_id.active
-            or not self.instance_id.fulfillment_export_enabled
-        ):
+        if self.env.context.get("skip_shopify_fulfillment_push"):
             return
         summary = self._fulfillment_push_failed_summary()
         pickings = self.odoo_id.picking_ids.sudo().filtered(
@@ -175,7 +170,6 @@ class ShopifyOrderFulfillmentSync(models.Model):
             binding = self._upsert_fulfillment_order(payload)
             imported |= binding
             seen.add(binding.shopify_id)
-
         stale = self.fulfillment_order_ids.filtered(
             lambda item: item.shopify_id not in seen
         )
@@ -502,12 +496,7 @@ class ShopifyOrderFulfillmentSync(models.Model):
             url,
         )
 
-    # SW-OCA-005: already-queued jobs must also respect export opt-in.
     def _job_push_picking_fulfillment(self, picking_id):
-        if not (
-            self.instance_id.active and self.instance_id.fulfillment_export_enabled
-        ):
-            return False
         result = self._push_picking_fulfillment(picking_id)
         if result:
             self._close_fulfillment_push_activities(picking_id)
@@ -586,9 +575,7 @@ class ShopifyOrderFulfillmentSync(models.Model):
     def _push_picking_fulfillment(self, picking_id):  # noqa: C901
         self = self.sudo()
         self.ensure_one()
-        if not (
-            self.instance_id.active and self.instance_id.fulfillment_export_enabled
-        ):
+        if not self.instance_id.active:
             return False
         picking = self.env["stock.picking"].browse(picking_id).exists()
         if (
@@ -1002,14 +989,10 @@ class ShopifyOrderFulfillmentSync(models.Model):
 class ShopifyFulfillmentOrderActions(models.Model):
     _inherit = "shopify.fulfillment.order"
 
-    # SW-OCA-005: block already-queued manual hold-release mutations.
     def _job_release_hold(self):
         self = self.sudo()
         self.ensure_one()
-        if (
-            not self.instance_id.active
-            or not self.instance_id.fulfillment_export_enabled
-        ):
+        if not self.instance_id.active:
             return False
         hold_ids = [
             hold["id"] for hold in (self.fulfillment_holds or []) if hold.get("id")
@@ -1043,7 +1026,6 @@ class ShopifyFulfillmentOrderActions(models.Model):
 class ShopifyFulfillmentActions(models.Model):
     _inherit = "shopify.fulfillment"
 
-    # SW-OCA-005: tracking updates are Shopify writes.
     def _job_update_tracking(self):
         """Send the current carrier and tracking number of the delivery."""
         self = self.sudo()  # noqa: PLW0642
@@ -1051,7 +1033,6 @@ class ShopifyFulfillmentActions(models.Model):
         picking = self.picking_id
         if not (
             self.instance_id.active
-            and self.instance_id.fulfillment_export_enabled
             and self.shopify_id
             and self.origin == "odoo"
             and picking.state == "done"
@@ -1130,10 +1111,7 @@ class ShopifyFulfillmentActions(models.Model):
     def _job_cancel_shopify(self):
         self = self.sudo()
         self.ensure_one()
-        if (
-            not self.instance_id.active
-            or not self.instance_id.fulfillment_export_enabled
-        ):
+        if not self.instance_id.active:
             return False
         if not self.shopify_id:
             raise ShopifyFulfillmentError(
@@ -1193,7 +1171,6 @@ class StockPickingShopifyFulfillmentSync(models.Model):
             self._queue_shopify_tracking_update()
         return result
 
-    # SW-OCA-005: only enqueue tracking with explicit export opt-in.
     def _queue_shopify_tracking_update(self):
         """Send a carrier or tracking number changed after the push."""
         for picking in self.filtered(
@@ -1204,11 +1181,7 @@ class StockPickingShopifyFulfillmentSync(models.Model):
             # Any stock user may edit the tracking; only the lookup of the
             # fulfillments needs Shopify access.
             fulfillments = picking.sudo().shopify_fulfillment_ids.filtered(
-                lambda item: (
-                    item.shopify_id
-                    and item.origin == "odoo"
-                    and item.instance_id.fulfillment_export_enabled
-                )
+                lambda item: item.shopify_id and item.origin == "odoo"
             )
             for fulfillment in fulfillments:
                 fulfillment.with_delay(
@@ -1218,7 +1191,6 @@ class StockPickingShopifyFulfillmentSync(models.Model):
                     identity_key=f"shopify.fulfillment.tracking.{fulfillment.id}",
                 )._job_update_tracking()
 
-    # SW-OCA-005: outbound picking completion must be opted in.
     def _action_done(self, *args, **kwargs):
         result = super()._action_done(*args, **kwargs)
         if self.env.context.get("skip_shopify_fulfillment_push"):
@@ -1229,10 +1201,10 @@ class StockPickingShopifyFulfillmentSync(models.Model):
                 item.state == "done" and item.picking_type_id.code == "outgoing"
             )
         ):
+            # Any stock user may validate a delivery; only the lookup of the
+            # order bindings needs Shopify access.
             bindings = picking.sale_id.sudo().shopify_binding_ids.filtered(
-                lambda item: (
-                    not item.is_draft and item.instance_id.fulfillment_export_enabled
-                )
+                lambda item: not item.is_draft
             )
             synced = bindings.filtered(lambda item: item.state == "synced")
             if bindings - synced:
@@ -1600,17 +1572,10 @@ class ShopifyExternalFulfillmentImport(models.Model):
         )
         return True
 
-    # SW-OCA-002: inbound fulfillment respects historical confirmation cutoff.
     def _confirm_external_order(self):
         sale_order = self.order_binding_id.odoo_id
         if sale_order.state not in ("draft", "sent"):
             return
-        cutoff = self.instance_id.auto_confirm_order_date_from
-        created = self.order_binding_id.created_at
-        if cutoff and (not created or created < cutoff):
-            raise ShopifyFulfillmentError(
-                self.env._("Historical order cannot be confirmed automatically.")
-            )
         # Shopify shipped the items, so the quotation is confirmed to get its
         # deliveries, which keep the risk hold of the order.
         sale_order.action_confirm()
