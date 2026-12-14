@@ -664,9 +664,7 @@ class ShopifyOrderSync(models.Model):
         )
         return binding.id
 
-    # SW-OCA-007: address fallback and confirmed-order address checks add
-    # branches. Keep the exception local until they are split out upstream.
-    def _build_order(self, binding, instance, order_data):  # noqa: C901
+    def _build_order(self, binding, instance, order_data):
         sale_order = binding.odoo_id
         takes_shopify_name = instance.order_use_shopify_name and not sale_order
         completed_binding = self.env["shopify.order"]
@@ -725,30 +723,14 @@ class ShopifyOrderSync(models.Model):
         currency = self._currency(instance, order_data)
         partner = self._partner(instance, order_data)
         pricelist = self._pricelist(instance, currency)
-        shipping_address = order_data.get("shipping_address")
-        billing_address = order_data.get("billing_address")
-        has_shipping_details = self._has_order_address_details(shipping_address)
-        has_billing_details = self._has_order_address_details(billing_address)
-        # On Shopify plans without protected customer data we may receive only
-        # countryCodeV2. That cannot establish a contact/address change.
-        # SW-OCA-007: do not replace stored contacts with incomplete addresses.
-        # See docs/OCA-DEVIATIONS.md.
-        # Preserve existing Odoo contacts rather than replacing them with the
-        # guest partner (or treating the absence of PII as address drift).
-        shipping_partner = (
-            sale_order.partner_shipping_id
-            if sale_order and not has_shipping_details
-            else self._order_address_partner(partner, shipping_address, "delivery")
-        )
-        billing_partner = (
-            sale_order.partner_invoice_id
-            if sale_order and not has_billing_details
-            else self._order_address_partner(partner, billing_address, "invoice")
-        )
         values = {
             "partner_id": partner.id,
-            "partner_shipping_id": shipping_partner.id,
-            "partner_invoice_id": billing_partner.id,
+            "partner_shipping_id": self._order_address_partner(
+                partner, order_data.get("shipping_address"), "delivery"
+            ).id,
+            "partner_invoice_id": self._order_address_partner(
+                partner, order_data.get("billing_address"), "invoice"
+            ).id,
             "company_id": instance.company_id.id,
             "pricelist_id": pricelist.id,
             "currency_id": currency.id,
@@ -777,41 +759,6 @@ class ShopifyOrderSync(models.Model):
                 )
             write_values = values
             if sale_order.state not in ("draft", "sent"):
-                # Do not rely solely on contact IDs: two Shopify address
-                # versions can reuse the same partner if a material field
-                # (phone/province/company) was left out of matching.
-                billing_changed = has_billing_details and (
-                    sale_order.partner_invoice_id.id != values["partner_invoice_id"]
-                    or not self._is_same_order_address(
-                        sale_order.partner_invoice_id,
-                        self._order_address_values(partner, billing_address, "invoice"),
-                    )
-                )
-                shipping_changed = has_shipping_details and (
-                    sale_order.partner_shipping_id.id != values["partner_shipping_id"]
-                    or not self._is_same_order_address(
-                        sale_order.partner_shipping_id,
-                        self._order_address_values(
-                            partner, shipping_address, "delivery"
-                        ),
-                    )
-                )
-                if billing_changed:
-                    raise ShopifyOrderImportError(
-                        self.env._(
-                            "Shopify billing address differs from the confirmed "
-                            "Odoo order %s; review its invoice address manually.",
-                            sale_order.name,
-                        )
-                    )
-                if shipping_changed:
-                    raise ShopifyOrderImportError(
-                        self.env._(
-                            "Shopify shipping address differs from the confirmed "
-                            "Odoo order %s; review its open deliveries manually.",
-                            sale_order.name,
-                        )
-                    )
                 # Odoo 19 rejects these commercial fields on confirmed
                 # orders even when their values have not changed.
                 immutable_fields = {
@@ -849,12 +796,6 @@ class ShopifyOrderSync(models.Model):
         self._verify_total(sale_order, currency, instance, order_data)
         return sale_order
 
-    @staticmethod
-    def _has_order_address_details(address):
-        return bool(
-            address and any(address.get(key) for key in ("address1", "city", "zip"))
-        )
-
     def _order_address_partner(self, partner, address, address_type):
         """Return the contact of a Shopify order address.
 
@@ -862,7 +803,7 @@ class ShopifyOrderSync(models.Model):
         otherwise a delivery or invoice contact is created under the customer.
         Without an address the customer itself is used.
         """
-        if not self._has_order_address_details(address):
+        if not address or not any(address[key] for key in ("address1", "city", "zip")):
             return partner
         values = self._order_address_values(partner, address, address_type)
         # A shared guest customer can collect many contacts, so let the
@@ -889,10 +830,10 @@ class ShopifyOrderSync(models.Model):
 
     def _order_address_values(self, partner, address, address_type):
         country = self.env["res.country"]
-        if address.get("country"):
+        if address["country"]:
             country = country.search([("code", "=", address["country"])], limit=1)
         state = self.env["res.country.state"]
-        if country and address.get("province"):
+        if country and address["province"]:
             state = state.search(
                 [
                     ("country_id", "=", country.id),
@@ -903,49 +844,30 @@ class ShopifyOrderSync(models.Model):
                 limit=1,
             )
         name = " ".join(
-            part
-            for part in (address.get("first_name"), address.get("last_name"))
-            if part
+            part for part in (address["first_name"], address["last_name"]) if part
         )
-        company = (address.get("company") or "").strip()
-        # Odoo 19 explicitly clears res.partner.company_name when parent_id
-        # is present. Keep Shopify's company in the child contact's name,
-        # where it is retained and appears on delivery/invoice addresses.
-        if company and name:
-            name = f"{company} / {name}"
         return {
             "parent_id": partner.id,
             "company_id": partner.company_id.id,
             "type": address_type,
-            "name": name or company or partner.name,
-            "street": address.get("address1") or False,
-            "street2": address.get("address2") or False,
-            "city": address.get("city") or False,
+            "name": name or address["company"] or partner.name,
+            "street": address["address1"] or False,
+            "street2": address["address2"] or False,
+            "city": address["city"] or False,
             "state_id": state.id or False,
             "country_id": country.id or False,
-            "zip": address.get("zip") or False,
-            "phone": address.get("phone") or False,
+            "zip": address["zip"] or False,
+            "phone": address["phone"] or False,
         }
 
     def _is_same_order_address(self, partner, values):
-        def normalized(value):
+        def text(value):
             return (value or "").strip().casefold()
 
-        return (
-            all(
-                normalized(partner[field]) == normalized(values[field])
-                for field in (
-                    "name",
-                    "street",
-                    "street2",
-                    "city",
-                    "zip",
-                    "phone",
-                )
-            )
-            and partner.country_id.id == (values["country_id"] or False)
-            and partner.state_id.id == (values["state_id"] or False)
-        )
+        return all(
+            text(partner[field]) == text(values[field])
+            for field in ("name", "street", "street2", "city", "zip")
+        ) and partner.country_id.id == (values["country_id"] or False)
 
     def _shopify_order_extra_values(self, instance, order_data):
         """Allow optional modules to supply sale-order routing values."""
