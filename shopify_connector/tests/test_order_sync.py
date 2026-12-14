@@ -357,7 +357,7 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         before = self.env["sale.order"].search_count([])
 
         result = self.order_model._job_import_order(
-            self.instance.id, self._payload(order_id=2, total="10.02")
+            self.instance.id, self._payload(order_id=2, total="10.01")
         )
 
         binding = self.order_model.search(
@@ -368,47 +368,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         )
         self.assertFalse(result)
         self.assertEqual(binding.state, "error")
-        self.assertFalse(binding.odoo_id)
-        self.assertEqual(self.env["sale.order"].search_count([]), before)
-
-    def test_subtotal_rounding_adjustment_accepts_one_currency_unit(self):
-        result = self.order_model._job_import_order(
-            self.instance.id, self._payload(order_id=9, total="10.01")
-        )
-
-        binding = self.order_model.browse(result)
-        order = binding.odoo_id
-        adjustment = order.order_line.filtered(
-            lambda line: line.shopify_line_id
-            == "shopify-subtotal-adjustment:gid://shopify/Order/9"
-        )
-
-        self.assertTrue(result)
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(len(adjustment), 1)
-        self.assertAlmostEqual(order.amount_total, 10.01, places=2)
-        self.assertAlmostEqual(adjustment.price_unit, 0.01, places=2)
-        self.assertFalse(adjustment.tax_ids)
-
-    def test_no_discount_multi_unit_price_mismatch_is_not_rounding(self):
-        # SW-OCA-009: never hide an actual two-cent price difference merely
-        # because an order contains several units and no discount.
-        payload = self._payload(order_id=910, quantity=2, total="20.02")
-        for field in ("currentSubtotalPriceSet", "currentTotalPriceSet"):
-            payload[field] = self._bag("20.02")
-
-        before = self.env["sale.order"].search_count([])
-        result = self.order_model._job_import_order(self.instance.id, payload)
-
-        binding = self.order_model.search(
-            [
-                ("instance_id", "=", self.instance.id),
-                ("shopify_id", "=", "gid://shopify/Order/910"),
-            ]
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertIn("Order total mismatch", binding.error_message)
         self.assertFalse(binding.odoo_id)
         self.assertEqual(self.env["sale.order"].search_count([]), before)
 
@@ -523,56 +482,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
         self.assertAlmostEqual(sale.amount_total, 12.00)
 
-    def test_confirmed_order_removes_and_restores_rounding_line(self):
-        self.instance.order_confirmation_policy = "auto"
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=613, total="10.01", displayFinancialStatus="PAID"
-                ),
-            )
-        )
-        sale = binding.odoo_id
-        adjustment = sale.order_line.filtered(
-            lambda line: line.shopify_line_id
-            == "shopify-subtotal-adjustment:gid://shopify/Order/613"
-        )
-        self.assertEqual(sale.state, "sale")
-        self.assertEqual(len(adjustment), 1)
-
-        removed = self._payload(
-            order_id=613,
-            total="10.00",
-            updatedAt="2026-01-11T10:00:00Z",
-            displayFinancialStatus="PAID",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(adjustment.product_uom_qty, 0)
-        self.assertAlmostEqual(sale.amount_total, 10.00)
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed), binding.id
-        )
-        self.assertEqual(len(sale.order_line & adjustment), 1)
-
-        restored = self._payload(
-            order_id=613,
-            total="10.01",
-            updatedAt="2026-01-12T10:00:00Z",
-            displayFinancialStatus="PAID",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, restored),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(adjustment.product_uom_qty, 1)
-        self.assertAlmostEqual(sale.amount_total, 10.01)
-
     def test_confirmed_auxiliary_cleanup_does_not_unlink(self):
         binding = self._import_confirmed_two_line_order(615)
         sale = binding.odoo_id
@@ -640,54 +549,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(first.product_uom_qty, 1)
         self.assertEqual(duplicate.product_uom_qty, 0)
         self.assertAlmostEqual(sale.amount_total, 22.00)
-
-    def test_confirmed_order_zeroes_duplicate_rounding_lines(self):
-        self.instance.order_confirmation_policy = "auto"
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=617,
-                    total="10.01",
-                    displayFinancialStatus="PAID",
-                ),
-            )
-        )
-        sale = binding.odoo_id
-        adjustment = sale.order_line.filtered(
-            lambda line: line.shopify_line_id
-            == "shopify-subtotal-adjustment:gid://shopify/Order/617"
-        )
-        self.assertEqual(len(adjustment), 1)
-        duplicate = adjustment.with_context(shopify_order_import=True).copy(
-            default={
-                "order_id": sale.id,
-                "shopify_line_id": adjustment.shopify_line_id,
-            }
-        )
-        payload = self._payload(
-            order_id=617,
-            total="10.01",
-            displayFinancialStatus="PAID",
-            updatedAt="2026-01-12T10:00:00Z",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, payload),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertTrue(duplicate.exists())
-        self.assertEqual(duplicate.product_uom_qty, 0)
-        self.assertEqual(
-            len(
-                sale.order_line.filtered(
-                    lambda line: line.shopify_line_id
-                    == "shopify-subtotal-adjustment:gid://shopify/Order/617"
-                )
-            ),
-            2,
-        )
-        self.assertAlmostEqual(sale.amount_total, 10.01)
 
     def test_draft_order_removes_obsolete_duty_line(self):
         binding = self.order_model.browse(

@@ -1209,7 +1209,6 @@ class ShopifyOrderSync(models.Model):
                 self._remove_line(sale_order, line_binding)
         self._apply_shipping_lines(binding, sale_order, instance, order_data, country)
         self._apply_duties_line(sale_order, instance, order_data)
-        self._apply_subtotal_adjustment(binding, sale_order, instance, order_data)
 
     def _remove_line(self, sale_order, line_binding):
         """Remove a line that Shopify refunded in full or no longer sends."""
@@ -1328,7 +1327,6 @@ class ShopifyOrderSync(models.Model):
         for identifier, line_binding in existing.items():
             if identifier not in incoming_ids:
                 self._remove_auxiliary_lines(sale_order, line_binding.odoo_id)
-
         self._apply_shipping_carrier(instance, sale_order, order_data)
 
     # SW-OCA-006: confirmed-order auxiliary lines must not be unlinked.
@@ -1397,224 +1395,6 @@ class ShopifyOrderSync(models.Model):
                 .create(values)
             )
 
-    def _apply_subtotal_adjustment(
-        self,
-        binding,
-        sale_order,
-        instance,
-        order_data,
-    ):
-        identifier = f"shopify-subtotal-adjustment:{order_data['id']}"
-
-        existing = sale_order.order_line.filtered(
-            lambda line: line.shopify_line_id == identifier
-        )
-
-        use_presentment = instance.order_currency_policy == "presentment"
-        currency = sale_order.currency_id
-        rounding = Decimal(str(currency.rounding))
-        tolerance = rounding / Decimal("2")
-
-        # ------------------------------------------------------------
-        # 1. Shopify tax and Odoo tax must already match.
-        #    Otherwise this is NOT a rounding adjustment.
-        # ------------------------------------------------------------
-
-        expected_tax = decimal_amount(
-            selected_money(
-                order_data["tax_total"],
-                use_presentment,
-            )["amount"]
-        )
-
-        sale_order.invalidate_recordset(
-            ["amount_untaxed", "amount_tax", "amount_total"]
-        )
-
-        actual_tax = Decimal(str(sale_order.amount_tax))
-
-        if abs(actual_tax - expected_tax) >= tolerance:
-            self._remove_auxiliary_lines(sale_order, existing)
-            return
-
-        # ------------------------------------------------------------
-        # 2. Compare Shopify's order-level subtotal with the sum of
-        #    the actual imported Shopify PRODUCT lines.
-        #
-        #    Shipping, duties and this adjustment line are excluded.
-        # ------------------------------------------------------------
-
-        product_bindings = binding.line_binding_ids.filtered(
-            lambda item: not item.is_shipping and item.odoo_id
-        )
-        product_lines = product_bindings.mapped("odoo_id")
-
-        if order_data["taxes_included"]:
-            actual_subtotal = sum(
-                (Decimal(str(line.price_total)) for line in product_lines),
-                Decimal("0"),
-            )
-        else:
-            actual_subtotal = sum(
-                (Decimal(str(line.price_subtotal)) for line in product_lines),
-                Decimal("0"),
-            )
-
-        expected_subtotal = decimal_amount(
-            selected_money(
-                order_data["subtotal"],
-                use_presentment,
-            )["amount"]
-        )
-
-        subtotal_difference = expected_subtotal - actual_subtotal
-
-        # ------------------------------------------------------------
-        # 3. Independently calculate the remaining ORDER total
-        #    difference.
-        #
-        #    Ignore an existing adjustment from a previous import.
-        # ------------------------------------------------------------
-
-        existing_total = sum(
-            (Decimal(str(line.price_total)) for line in existing),
-            Decimal("0"),
-        )
-
-        current_total_without_adjustment = (
-            Decimal(str(sale_order.amount_total)) - existing_total
-        )
-
-        expected_total = decimal_amount(
-            self._shopify_expected_order_total(
-                instance,
-                order_data,
-            )
-        )
-
-        total_difference = expected_total - current_total_without_adjustment
-
-        # ------------------------------------------------------------
-        # 4. The subtotal discrepancy must explain the ENTIRE order
-        #    discrepancy.
-        #
-        #    If not, something else is wrong: duties, shipping,
-        #    fees, taxes, etc. Do not hide it.
-        # ------------------------------------------------------------
-
-        if abs(subtotal_difference - total_difference) >= tolerance:
-            self._remove_auxiliary_lines(sale_order, existing)
-            return
-
-        # Nothing to reconcile.
-        if abs(subtotal_difference) < tolerance:
-            self._remove_auxiliary_lines(sale_order, existing)
-            return
-
-        # ------------------------------------------------------------
-        # 5. Guardrail:
-        #
-        #    Allow at most one currency rounding unit per current
-        #    Shopify item, capped at 50 minor currency units.
-        #
-        #    Examples with 0.01 rounding:
-        #      17 items -> max 0.17
-        #      46 items -> max 0.46
-        #      100 items -> max 0.50
-        # ------------------------------------------------------------
-
-        item_count = sum(max(0, int(line["quantity"])) for line in order_data["lines"])
-
-        # SW-OCA-009: a quantity-dependent tolerance without any discount
-        # could mask a real price mismatch (e.g. 2 x 10.00 vs 20.02).
-        # Keep the existing one-minor-unit legacy allowance, but only
-        # permit per-unit accumulation when a product line has a discount.
-        has_discount = any(line.discount for line in product_lines)
-        allowed_units = min(max(item_count, 1), 50) if has_discount else 1
-        max_adjustment = rounding * Decimal(str(allowed_units))
-
-        if abs(subtotal_difference) > max_adjustment:
-            self._remove_auxiliary_lines(sale_order, existing)
-            return
-
-        # ------------------------------------------------------------
-        # 6. Create/update the technical tax-free adjustment line.
-        # ------------------------------------------------------------
-
-        product = self._shopify_adjustment_product(instance)
-
-        values = {
-            "order_id": sale_order.id,
-            "product_id": product.id,
-            "name": self.env._("Shopify Subtotal Rounding"),
-            "product_uom_qty": 1,
-            "product_uom_id": product.uom_id.id,
-            "price_unit": format(subtotal_difference, "f"),
-            "discount": 0,
-            "tax_ids": [Command.clear()],
-            "shopify_line_id": identifier,
-            "shopify_expected_total": format(
-                subtotal_difference,
-                "f",
-            ),
-        }
-
-        if existing:
-            line = existing[:1]
-
-            line.with_context(shopify_order_import=True).write(values)
-
-            self._remove_auxiliary_lines(sale_order, existing - line)
-
-        else:
-            (
-                self.env["sale.order.line"]
-                .with_company(instance.company_id)
-                .with_context(shopify_order_import=True)
-                .create(values)
-            )
-
-    def _shopify_adjustment_product(self, instance):
-        product = (
-            self.env["product.product"]
-            .sudo()
-            .with_company(instance.company_id)
-            .search(
-                [
-                    (
-                        "default_code",
-                        "=",
-                        "SHOPIFY-SUBTOTAL-ROUNDING",
-                    ),
-                    (
-                        "company_id",
-                        "=",
-                        instance.company_id.id,
-                    ),
-                ],
-                limit=1,
-            )
-        )
-
-        if not product:
-            product = (
-                self.env["product.product"]
-                .sudo()
-                .with_company(instance.company_id)
-                .create(
-                    {
-                        "name": self.env._("Shopify Subtotal Rounding"),
-                        "default_code": ("SHOPIFY-SUBTOTAL-ROUNDING"),
-                        "type": "service",
-                        "sale_ok": True,
-                        "purchase_ok": False,
-                        "company_id": instance.company_id.id,
-                    }
-                )
-            )
-
-        return product
-
     def _apply_shipping_carrier(self, instance, sale_order, order_data):
         """Set the carrier mapped to the order's Shopify shipping method.
 
@@ -1663,7 +1443,6 @@ class ShopifyOrderSync(models.Model):
             ],
             limit=1,
         )
-
         if variant:
             return variant.odoo_id
         if (
