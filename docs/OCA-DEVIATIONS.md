@@ -119,7 +119,9 @@ Release 1 therefore keeps the three fields, without logic or views, in
 `models/switchology_transition.py`. Release 2 deletes that file. Rehearsed on a
 synthetic 19.0 database from the production pin `24ad663`: `-u shopify_connector` for
 release 1 and then release 2 both exit 0, upgrade `switchology_shopify` with it, and
-keep the values of all moved fields.
+keep the values of all moved fields. Release 1 went to production on 2026-12-14. Release
+2 (this change) removes `models/switchology_transition.py`; the three fields now live
+only in the add-on.
 
 **Tests.** The connector modules' own tests expect OCA defaults and run in a database
 **without** `switchology_shopify` (as in this repository's CI). With the add-on
