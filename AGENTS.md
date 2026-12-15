@@ -25,10 +25,12 @@
   address fields on this fork's 19.0 branch. A merged change is not a deployment: verify
   the pinned Odoo submodule and runtime API responses before relying on complete address
   data.
-- Historical imported order payloads may contain only country-level fields. Do not
-  invent or infer missing addresses, treat absent fields as changes, mistake a current
-  customer default address for an order-specific historical address, or use Odoo as the
-  source of customer shipping information.
+- Shopify owns customer addresses (decision 2026-12-13). Order imports follow OCA: a
+  reimport may point the delivery contact of a confirmed technical order to the current
+  Shopify order address; the invoice contact of a confirmed order is not rewritten. Do
+  not invent or infer missing addresses, mistake a current customer default address for
+  an order-specific historical address, or use Odoo as the source of customer shipping
+  information.
 
 ## Branches and upstream
 
@@ -50,13 +52,11 @@ These are Switchology requirements, not assumptions for every connector installa
   Shopify is authoritative for these operations.
 - Preserve creation-date import cutoffs and independent auto-confirm cutoffs. Already
   synchronized historical orders may receive permitted updates.
-- Preserve idempotency, concurrency safety, durable drift reconciliation and retries,
-  cancellation, and refund behavior.
+- Preserve idempotency, concurrency safety, retries, cancellation, and refund behavior.
+  Order drift reconciliation follows OCA: a failed import stays visible as an error on
+  its binding and queue job; it is retried by the binding's Retry action or when Shopify
+  updates the order again.
 - Keep shop-money and presentment-money amounts and tax calculations consistent.
-- Preserve existing Odoo contacts when an order payload still contains only
-  country-level or otherwise incomplete addresses; do not overwrite them with
-  placeholders. Verify full-address reimports against legacy bindings before production
-  deployment.
 - Preserve switches for disabling Shopify fulfillment writes, automatic delivery
   validation, and inventory exports. Never silently enable outbound Shopify operations.
 - Keep webhook HMAC verification, event deduplication, and safe queue dispatch intact.

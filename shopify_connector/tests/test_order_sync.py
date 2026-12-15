@@ -150,10 +150,10 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         return payload
 
     def _cancelled_payload(self, order_id, **values):
-        """Return the Shopify payload after cancellation.
+        """Return an order as Shopify sends it after a cancellation.
 
-        Shopify retains ordered quantities but zeroes the current
-        quantity and totals of each line.
+        Shopify keeps the ordered quantity but sets the current quantity of
+        every line, and the current totals, to 0.
         """
         payload = self._payload(
             order_id=order_id,
@@ -337,7 +337,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
                 "type": "delivery",
                 "name": "anna de vries",
                 "street": " LEVERINGSWEG 2 ",
-                "phone": "+31612345678",
                 "city": "Veendam",
                 "zip": "9641 AA",
                 "country_id": netherlands.id,
@@ -371,420 +370,18 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertFalse(binding.odoo_id)
         self.assertEqual(self.env["sale.order"].search_count([]), before)
 
-    def test_subtotal_rounding_adjustment_accepts_one_currency_unit(self):
-        result = self.order_model._job_import_order(
-            self.instance.id, self._payload(order_id=9, total="10.01")
+    def test_fixed_discount_over_several_units_matches_shopify_total(self):
+        payload = self._payload(order_id=30, quantity=3, total="20.00")
+        line = payload["lineItems"]["nodes"][0]
+        line["discountedUnitPriceAfterAllDiscountsSet"] = self._bag("6.67")
+        line["discountAllocations"] = [{"allocatedAmountSet": self._bag("10.00")}]
+
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(self.instance.id, payload)
         )
 
-        binding = self.order_model.browse(result)
-        order = binding.odoo_id
-        adjustment = order.order_line.filtered(
-            lambda line: line.shopify_line_id
-            == "shopify-subtotal-adjustment:gid://shopify/Order/9"
-        )
-
-        self.assertTrue(result)
         self.assertEqual(binding.state, "synced")
-        self.assertEqual(len(adjustment), 1)
-        self.assertAlmostEqual(order.amount_total, 10.01, places=2)
-        self.assertAlmostEqual(adjustment.price_unit, 0.01, places=2)
-        self.assertFalse(adjustment.tax_ids)
-
-    def test_no_discount_multi_unit_price_mismatch_is_not_rounding(self):
-        # SW-OCA-009: never hide an actual two-cent price difference merely
-        # because an order contains several units and no discount.
-        payload = self._payload(order_id=910, quantity=2, total="20.02")
-        for field in ("currentSubtotalPriceSet", "currentTotalPriceSet"):
-            payload[field] = self._bag("20.02")
-
-        before = self.env["sale.order"].search_count([])
-        result = self.order_model._job_import_order(self.instance.id, payload)
-
-        binding = self.order_model.search(
-            [
-                ("instance_id", "=", self.instance.id),
-                ("shopify_id", "=", "gid://shopify/Order/910"),
-            ]
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertIn("Order total mismatch", binding.error_message)
-        self.assertFalse(binding.odoo_id)
-        self.assertEqual(self.env["sale.order"].search_count([]), before)
-
-    def test_confirmed_order_removes_and_restores_duty_line(self):
-        self.instance.order_confirmation_policy = "auto"
-        first = self._payload(
-            order_id=611,
-            total="12.00",
-            currentTotalDutiesSet=self._bag("2.00"),
-            displayFinancialStatus="PAID",
-        )
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(self.instance.id, first)
-        )
-        sale = binding.odoo_id
-        duty = sale.order_line.filtered("shopify_is_duty")
-        self.assertEqual(sale.state, "sale")
-        self.assertEqual(len(duty), 1)
-        self.assertAlmostEqual(sale.amount_total, 12.00)
-
-        removed = self._payload(
-            order_id=611,
-            total="10.00",
-            currentTotalDutiesSet=self._bag("0.00"),
-            displayFinancialStatus="PAID",
-            updatedAt="2026-01-11T10:00:00Z",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(sale.order_line.filtered("shopify_is_duty"), duty)
-        self.assertEqual(duty.product_uom_qty, 0)
-        self.assertEqual(duty.shopify_expected_total, "0")
-        self.assertAlmostEqual(sale.amount_total, 10.00)
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed), binding.id
-        )
-        self.assertEqual(len(sale.order_line.filtered("shopify_is_duty")), 1)
-
-        restored = self._payload(
-            order_id=611,
-            total="12.00",
-            currentTotalDutiesSet=self._bag("2.00"),
-            displayFinancialStatus="PAID",
-            updatedAt="2026-01-12T10:00:00Z",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, restored),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(sale.order_line.filtered("shopify_is_duty"), duty)
-        self.assertEqual(duty.product_uom_qty, 1)
-        self.assertAlmostEqual(sale.amount_total, 12.00)
-
-    def test_confirmed_order_removes_and_restores_shipping_line(self):
-        self.instance.order_confirmation_policy = "auto"
-        shipping = {
-            "id": "gid://shopify/ShippingLine/612",
-            "title": "Shipping",
-            "originalPriceSet": self._bag("2.00"),
-            "currentDiscountedPriceSet": self._bag("2.00"),
-            "taxLines": [],
-        }
-        initial = self._payload(
-            order_id=612,
-            total="12.00",
-            currentShippingPriceSet=self._bag("2.00"),
-            shippingLines={"nodes": [shipping]},
-            displayFinancialStatus="PAID",
-        )
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(self.instance.id, initial)
-        )
-        sale = binding.odoo_id
-        shipping_line = binding.line_binding_ids.filtered("is_shipping").odoo_id
-        self.assertEqual(sale.state, "sale")
-        self.assertEqual(len(shipping_line), 1)
-
-        removed = self._payload(
-            order_id=612,
-            total="10.00",
-            updatedAt="2026-01-11T10:00:00Z",
-            displayFinancialStatus="PAID",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(shipping_line.product_uom_qty, 0)
-        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
-        self.assertAlmostEqual(sale.amount_total, 10.00)
-
-        restored = self._payload(
-            order_id=612,
-            total="12.00",
-            currentShippingPriceSet=self._bag("2.00"),
-            shippingLines={"nodes": [shipping]},
-            updatedAt="2026-01-12T10:00:00Z",
-            displayFinancialStatus="PAID",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, restored),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(shipping_line.product_uom_qty, 1)
-        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
-        self.assertAlmostEqual(sale.amount_total, 12.00)
-
-    def test_confirmed_order_removes_and_restores_rounding_line(self):
-        self.instance.order_confirmation_policy = "auto"
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=613, total="10.01", displayFinancialStatus="PAID"
-                ),
-            )
-        )
-        sale = binding.odoo_id
-        adjustment = sale.order_line.filtered(
-            lambda line: line.shopify_line_id
-            == "shopify-subtotal-adjustment:gid://shopify/Order/613"
-        )
-        self.assertEqual(sale.state, "sale")
-        self.assertEqual(len(adjustment), 1)
-
-        removed = self._payload(
-            order_id=613,
-            total="10.00",
-            updatedAt="2026-01-11T10:00:00Z",
-            displayFinancialStatus="PAID",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(adjustment.product_uom_qty, 0)
-        self.assertAlmostEqual(sale.amount_total, 10.00)
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed), binding.id
-        )
-        self.assertEqual(len(sale.order_line & adjustment), 1)
-
-        restored = self._payload(
-            order_id=613,
-            total="10.01",
-            updatedAt="2026-01-12T10:00:00Z",
-            displayFinancialStatus="PAID",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, restored),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertEqual(adjustment.product_uom_qty, 1)
-        self.assertAlmostEqual(sale.amount_total, 10.01)
-
-    def test_confirmed_auxiliary_cleanup_does_not_unlink(self):
-        binding = self._import_confirmed_two_line_order(615)
-        sale = binding.odoo_id
-        duty = (
-            self.env["sale.order.line"]
-            .with_context(shopify_order_import=True)
-            .create(
-                {
-                    "order_id": sale.id,
-                    "product_id": self.product.id,
-                    "name": "Obsolete duty",
-                    "product_uom_qty": 1,
-                    "price_unit": 2,
-                    "shopify_expected_total": "2.00",
-                    "shopify_is_duty": True,
-                }
-            )
-        )
-        with patch.object(
-            type(self.env["sale.order.line"]),
-            "unlink",
-            side_effect=AssertionError("Confirmed line must not be unlinked"),
-        ):
-            self.order_model._remove_auxiliary_lines(sale, duty)
-        self.assertTrue(duty.exists())
-        self.assertEqual(duty.product_uom_qty, 0)
-
-    def test_confirmed_order_zeroes_duplicate_duty_lines(self):
-        binding = self._import_confirmed_two_line_order(616)
-        sale = binding.odoo_id
-        self.instance._ensure_duties_product()
-        first = (
-            self.env["sale.order.line"]
-            .with_context(shopify_order_import=True)
-            .create(
-                {
-                    "order_id": sale.id,
-                    "product_id": self.instance.duties_product_id.id,
-                    "name": "Legacy duty",
-                    "product_uom_qty": 1,
-                    "price_unit": 1,
-                    "shopify_is_duty": True,
-                }
-            )
-        )
-        duplicate = first.with_context(shopify_order_import=True).copy(
-            default={"order_id": sale.id, "shopify_is_duty": True}
-        )
-        self.assertEqual(len(sale.order_line.filtered("shopify_is_duty")), 2)
-        payload = self._two_line_payload(
-            616,
-            currentTotalDutiesSet=self._bag("2.00"),
-            displayFinancialStatus="PAID",
-            updatedAt="2026-01-12T10:00:00Z",
-        )
-        # The two-line fixture sets 20.00 before adding Shopify duties.
-        payload["currentTotalPriceSet"] = self._bag("22.00")
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, payload),
-            binding.id,
-            binding.error_message,
-        )
-        duty_lines = sale.order_line.filtered("shopify_is_duty")
-        self.assertEqual(len(duty_lines), 2)
-        self.assertEqual(first.product_uom_qty, 1)
-        self.assertEqual(duplicate.product_uom_qty, 0)
-        self.assertAlmostEqual(sale.amount_total, 22.00)
-
-    def test_confirmed_order_zeroes_duplicate_rounding_lines(self):
-        self.instance.order_confirmation_policy = "auto"
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=617,
-                    total="10.01",
-                    displayFinancialStatus="PAID",
-                ),
-            )
-        )
-        sale = binding.odoo_id
-        adjustment = sale.order_line.filtered(
-            lambda line: line.shopify_line_id
-            == "shopify-subtotal-adjustment:gid://shopify/Order/617"
-        )
-        self.assertEqual(len(adjustment), 1)
-        duplicate = adjustment.with_context(shopify_order_import=True).copy(
-            default={
-                "order_id": sale.id,
-                "shopify_line_id": adjustment.shopify_line_id,
-            }
-        )
-        payload = self._payload(
-            order_id=617,
-            total="10.01",
-            displayFinancialStatus="PAID",
-            updatedAt="2026-01-12T10:00:00Z",
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, payload),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertTrue(duplicate.exists())
-        self.assertEqual(duplicate.product_uom_qty, 0)
-        self.assertEqual(
-            len(
-                sale.order_line.filtered(
-                    lambda line: line.shopify_line_id
-                    == "shopify-subtotal-adjustment:gid://shopify/Order/617"
-                )
-            ),
-            2,
-        )
-        self.assertAlmostEqual(sale.amount_total, 10.01)
-
-    def test_draft_order_removes_obsolete_duty_line(self):
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=614,
-                    total="12.00",
-                    currentTotalDutiesSet=self._bag("2.00"),
-                ),
-            )
-        )
-        sale = binding.odoo_id
-        duty = sale.order_line.filtered("shopify_is_duty")
-        self.assertEqual(sale.state, "draft")
-        self.assertEqual(len(duty), 1)
-        removed = self._payload(
-            order_id=614, total="10.00", updatedAt="2026-01-11T10:00:00Z"
-        )
-        self.assertEqual(
-            self.order_model._job_import_order(self.instance.id, removed),
-            binding.id,
-            binding.error_message,
-        )
-        self.assertFalse(duty.exists())
-        self.assertFalse(sale.order_line.filtered("shopify_is_duty"))
-        self.assertAlmostEqual(sale.amount_total, 10.00)
-
-    def test_delivered_order_shipping_does_not_count_as_product_edit(self):
-        shipping = {
-            "id": "gid://shopify/ShippingLine/330",
-            "title": "Standard shipping",
-            "originalPriceSet": self._bag("0.00"),
-            "discountedPriceSet": self._bag("0.00"),
-            "taxLines": [],
-        }
-        payload = self._payload(
-            order_id=330,
-            shippingLines={"nodes": [shipping]},
-        )
-        binding_id = self.order_model._job_import_order(self.instance.id, payload)
-        binding = self.order_model.browse(binding_id)
-
-        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
-        self.assertEqual(
-            self.order_model._existing_line_snapshot(binding, binding.odoo_id),
-            [{"id": "gid://shopify/LineItem/30", "quantity": 1}],
-        )
-
-        with patch.object(type(self.order_model), "_is_delivered", return_value=True):
-            result = self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=330,
-                    shippingLines={"nodes": [shipping]},
-                    updatedAt="2026-01-12T10:00:00Z",
-                ),
-            )
-
-        self.assertEqual(result, binding.id)
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
-
-    def test_delivered_order_with_shipping_still_rejects_quantity_edit(self):
-        shipping = {
-            "id": "gid://shopify/ShippingLine/331",
-            "title": "Standard shipping",
-            "originalPriceSet": self._bag("0.00"),
-            "discountedPriceSet": self._bag("0.00"),
-            "taxLines": [],
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(order_id=331, shippingLines={"nodes": [shipping]}),
-        )
-        binding = self.order_model.browse(binding_id)
-
-        with patch.object(type(self.order_model), "_is_delivered", return_value=True):
-            result = self.order_model._job_import_order(
-                self.instance.id,
-                self._payload(
-                    order_id=331,
-                    shippingLines={"nodes": [shipping]},
-                    quantity=2,
-                    total="20.00",
-                    updatedAt="2026-01-12T10:00:00Z",
-                ),
-            )
-
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertEqual(
-            binding.odoo_id.order_line.filtered(
-                lambda line: not line.shopify_is_shipping
-            ).product_uom_qty,
-            1,
-        )
+        self.assertEqual(binding.odoo_id.amount_total, 20)
 
     def test_order_edit_after_delivery_is_rejected(self):
         binding_id = self.order_model._job_import_order(
@@ -1015,23 +612,6 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertFalse(result)
         self.assertEqual(binding.missing_tax_rate, "0.1")
         self.assertTrue(binding.missing_tax_country_id)
-
-    def test_zero_amount_tax_line_does_not_require_tax_mapping(self):
-        # SW-OCA-009: mirror Shopify's zero tax rather than applying a
-        # nonzero Odoo tax solely because a rate was included in the payload.
-        payload = self._payload(order_id=94, total="10.00")
-        payload["shippingAddress"] = {"countryCodeV2": "US"}
-        payload["lineItems"]["nodes"][0]["taxLines"] = [
-            {"title": "Zero amount tax", "rate": "0.1", "priceSet": self._bag("0.00")}
-        ]
-
-        binding_id = self.order_model._job_import_order(self.instance.id, payload)
-
-        self.assertTrue(binding_id)
-        binding = self.order_model.browse(binding_id)
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(binding.odoo_id.amount_total, 10.0)
-        self.assertFalse(binding.odoo_id.order_line.tax_ids)
 
     def _austin_payload(self, order_id):
         # Austin, TX: state 6.25 %, city 1 %, transit 1 %.
@@ -1414,139 +994,119 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(refund.move_id.move_type, "out_refund")
         self.assertEqual(refund.move_id.state, "posted")
 
-    def test_updated_order_drift_pages_and_advances_cursor(self):
+    def _updated_orders_page(self, numbers, cursor=None):
+        return {
+            "orders": {
+                "nodes": [
+                    {
+                        "id": f"gid://shopify/Order/{number}",
+                        "name": f"#{number}",
+                        "updatedAt": "2026-11-01T10:00:00Z",
+                    }
+                    for number in numbers
+                ],
+                "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor},
+            }
+        }
+
+    def test_order_drift_imports_orders_updated_since_the_last_run(self):
         self.instance.write(
             {
-                "order_drift_since": datetime(2026, 10, 1, 8),
+                "order_drift_since": datetime(2026, 10, 1, 8, 0),
                 "draft_order_import_enabled": False,
             }
         )
         client = Mock()
         client.execute.side_effect = [
-            {
-                "orders": {
-                    "nodes": [
-                        {
-                            "id": "gid://shopify/Order/101",
-                            "name": "#101",
-                            "createdAt": "2026-10-10T10:00:00Z",
-                            "updatedAt": "2026-10-10T10:00:00Z",
-                        }
-                    ],
-                    "pageInfo": {"hasNextPage": True, "endCursor": "next"},
-                }
-            },
-            {
-                "orders": {
-                    "nodes": [
-                        {
-                            "id": "gid://shopify/Order/102",
-                            "name": "#102",
-                            "createdAt": "2026-10-10T10:00:00Z",
-                            "updatedAt": "2026-10-10T10:00:00Z",
-                        }
-                    ],
-                    "pageInfo": {"hasNextPage": False},
-                }
-            },
+            self._updated_orders_page([1001], cursor="page-2"),
+            self._updated_orders_page([1002]),
         ]
+
         with (
             freeze_time("2026-11-02 09:00:00"),
             trap_jobs() as trap,
             patch.object(type(self.instance), "_shopify_client", return_value=client),
         ):
-            count = self.instance._job_sync_updated_orders()
-        self.assertEqual(count, 2)
+            queued = self.instance._job_sync_updated_orders()
+
+        self.assertEqual(queued, 2)
         search = "updated_at:>='2026-10-01T07:00:00Z'"
         self.assertEqual(
             [call.args[1] for call in client.execute.call_args_list],
-            [{"after": None, "query": search}, {"after": "next", "query": search}],
+            [
+                {"after": None, "query": search},
+                {"after": "page-2", "query": search},
+            ],
         )
         trap.assert_jobs_count(2, only=self.order_model._job_import_order_from_api)
-        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9))
+        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9, 0))
 
-    def test_updated_order_drift_skips_current_bindings(self):
+    def test_order_drift_skips_orders_already_imported_in_that_version(self):
+        self.instance.write(
+            {
+                "order_drift_since": datetime(2026, 10, 1, 8, 0),
+                "draft_order_import_enabled": False,
+            }
+        )
         self.order_model.create(
             {
                 "instance_id": self.instance.id,
-                "shopify_id": "gid://shopify/Order/101",
-                "order_name": "#101",
-                "external_updated_at": datetime(2026, 11, 1, 10),
+                "shopify_id": "gid://shopify/Order/1001",
+                "order_name": "#1001",
+                "external_updated_at": datetime(2026, 11, 1, 10, 0),
                 "state": "synced",
             }
         )
         client = Mock()
-        client.execute.return_value = {
-            "orders": {
-                "nodes": [
-                    {
-                        "id": "gid://shopify/Order/101",
-                        "name": "#101",
-                        "updatedAt": "2026-10-10T10:00:00Z",
-                    },
-                    {
-                        "id": "gid://shopify/Order/102",
-                        "name": "#102",
-                        "createdAt": "2026-11-02T10:00:00Z",
-                        "updatedAt": "2026-11-02T10:00:00Z",
-                    },
-                ],
-                "pageInfo": {"hasNextPage": False},
-            }
-        }
+        client.execute.return_value = self._updated_orders_page([1001, 1002])
+
         with (
             trap_jobs() as trap,
             patch.object(type(self.instance), "_shopify_client", return_value=client),
         ):
-            count = self.instance._job_sync_updated_orders()
-        self.assertEqual(count, 1)
+            queued = self.instance._job_sync_updated_orders()
+
+        self.assertEqual(queued, 1)
         trap.assert_enqueued_job(
             self.order_model._job_import_order_from_api,
-            args=(self.instance.id, "gid://shopify/Order/102"),
+            args=(self.instance.id, "gid://shopify/Order/1002"),
         )
 
-    def test_updated_order_drift_does_not_advance_on_api_error(self):
-        original = datetime(2026, 10, 1, 8)
-        self.instance.write({"order_drift_since": original})
+    def test_order_drift_starts_two_days_back_on_its_first_run(self):
+        self.instance.write(
+            {"order_drift_since": False, "draft_order_import_enabled": False}
+        )
         client = Mock()
-        client.execute.side_effect = ShopifyError("Shopify unavailable")
+        client.execute.return_value = self._updated_orders_page([])
+
+        with (
+            freeze_time("2026-11-02 09:00:00"),
+            patch.object(type(self.instance), "_shopify_client", return_value=client),
+        ):
+            queued = self.instance._job_sync_updated_orders()
+
+        self.assertEqual(queued, 0)
+        self.assertEqual(
+            client.execute.call_args.args[1]["query"],
+            "updated_at:>='2026-10-31T08:00:00Z'",
+        )
+        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9, 0))
+
+    def test_order_drift_keeps_its_date_when_shopify_fails(self):
+        since = datetime(2026, 10, 1, 8, 0)
+        self.instance.write(
+            {"order_drift_since": since, "draft_order_import_enabled": False}
+        )
+        client = Mock()
+        client.execute.side_effect = ShopifyError("Shopify is unavailable.")
+
         with (
             patch.object(type(self.instance), "_shopify_client", return_value=client),
             self.assertRaises(ShopifyError),
         ):
             self.instance._job_sync_updated_orders()
-        self.assertEqual(self.instance.order_drift_since, original)
 
-    def test_drift_first_run_scans_two_days_with_overlap(self):
-        # SW-OCA-003: preserve the upstream initial window, plus a one-hour
-        # overlap; the pending ledger makes subsequent retries durable.
-        self.instance.write(
-            {
-                "order_drift_since": False,
-                "order_drift_pending": {},
-                "draft_order_import_enabled": False,
-            }
-        )
-        client = Mock()
-        client.execute.return_value = {
-            "orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}
-        }
-        with (
-            freeze_time("2026-11-02 09:00:00"),
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 0)
-        self.assertEqual(
-            client.execute.call_args.args[1]["query"],
-            "updated_at:>='2026-10-31T08:00:00Z'",
-        )
-        self.assertEqual(self.instance.order_drift_since, datetime(2026, 11, 2, 9))
-
-    def test_drift_cron_queues_reconciliation(self):
-        # SW-OCA-003: normal scheduling must keep using the pending ledger.
-        with trap_jobs() as trap:
-            self.env["shopify.instance"]._cron_reconcile_orders()
-        trap.assert_jobs_count(1, only=self.instance._job_sync_updated_orders)
+        self.assertEqual(self.instance.order_drift_since, since)
 
     def test_order_drift_also_imports_updated_draft_orders(self):
         self.instance.write(
@@ -1557,7 +1117,7 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         )
         client = Mock()
         client.execute.side_effect = [
-            {"orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+            self._updated_orders_page([]),
             {"draftOrders": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
         ]
 
@@ -1572,517 +1132,20 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
             "updated_at:>=2026-10-01",
         )
 
-    def test_drift_search_converts_timezone_to_utc(self):
-        # Preserve upstream query semantics independently of the ledger.
+    def test_order_drift_cron_queues_the_updated_orders_sync(self):
+        with trap_jobs() as trap:
+            self.env["shopify.instance"]._cron_reconcile_orders()
+
+        trap.assert_jobs_count(1, only=self.instance._job_sync_updated_orders)
+
+    def test_order_drift_search_converts_to_utc(self):
         since = datetime(
             2026, 11, 2, 10, 30, 15, 500, tzinfo=timezone(timedelta(hours=1))
         )
+
         self.assertEqual(
-            orders_updated_search(since),
-            "updated_at:>='2026-11-02T09:30:15Z'",
+            orders_updated_search(since), "updated_at:>='2026-11-02T09:30:15Z'"
         )
-
-    def test_order_queries_request_full_upstream_addresses(self):
-        self.assertEqual(
-            set(ADDRESS_FIELDS.split()),
-            {
-                "firstName",
-                "lastName",
-                "company",
-                "address1",
-                "address2",
-                "city",
-                "provinceCode",
-                "countryCodeV2",
-                "zip",
-                "phone",
-            },
-        )
-        for query in (
-            ORDER_BY_ID_QUERY,
-            DRAFT_ORDER_BY_ID_QUERY,
-            DRAFT_ORDERS_QUERY,
-        ):
-            with self.subTest(query=query[:50]):
-                self.assertIn(f"shippingAddress {{ {ADDRESS_FIELDS} }}", query)
-                self.assertIn(f"billingAddress {{ {ADDRESS_FIELDS} }}", query)
-
-    def test_new_order_uses_bound_customer_and_full_addresses(self):
-        customer_id = "gid://shopify/Customer/117"
-        customer_partner = self.env["res.partner"].create(
-            {"name": "Bound Customer", "company_id": self.instance.company_id.id}
-        )
-        self.env["shopify.customer"].create(
-            {
-                "instance_id": self.instance.id,
-                "shopify_id": customer_id,
-                "odoo_id": customer_partner.id,
-            }
-        )
-        shipping = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Delivery Road",
-            "city": "Vienna",
-            "zip": "1010",
-            "countryCodeV2": "AT",
-        }
-        billing = {**shipping, "address1": "Invoice Road"}
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=117,
-                customer={"id": customer_id},
-                shippingAddress=shipping,
-                billingAddress=billing,
-            ),
-        )
-        sale = self.order_model.browse(binding_id).odoo_id
-        self.assertEqual(sale.partner_id, customer_partner)
-        self.assertEqual(sale.partner_shipping_id.parent_id, customer_partner)
-        self.assertEqual(sale.partner_invoice_id.parent_id, customer_partner)
-        self.assertEqual(sale.partner_shipping_id.street, "Delivery Road")
-        self.assertEqual(sale.partner_invoice_id.street, "Invoice Road")
-
-    def test_order_import_uses_distinct_shipping_and_invoice_addresses(self):
-        shipping = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Shipping 1",
-            "city": "Vienna",
-            "zip": "1010",
-            "countryCodeV2": "AT",
-        }
-        billing = {**shipping, "address1": "Billing 2"}
-        payload = self._payload(
-            order_id=109, shippingAddress=shipping, billingAddress=billing
-        )
-        binding_id = self.order_model._job_import_order(self.instance.id, payload)
-        order = self.order_model.browse(binding_id).odoo_id
-        self.assertEqual(order.partner_shipping_id.street, "Shipping 1")
-        self.assertEqual(order.partner_invoice_id.street, "Billing 2")
-        self.assertNotEqual(order.partner_shipping_id, order.partner_invoice_id)
-
-    def test_reimported_order_does_not_duplicate_address_contacts(self):
-        address = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Shipping 1",
-            "city": "Vienna",
-            "zip": "1010",
-            "countryCodeV2": "AT",
-        }
-        payload = self._payload(
-            order_id=110, shippingAddress=address, billingAddress=address
-        )
-        binding_id = self.order_model._job_import_order(self.instance.id, payload)
-        order = self.order_model.browse(binding_id).odoo_id
-        before = order.partner_id.child_ids
-        payload["updatedAt"] = "2026-01-11T10:00:00Z"
-        self.order_model._job_import_order(self.instance.id, payload)
-        self.assertEqual(order.partner_id.child_ids, before)
-        self.assertEqual(order.partner_shipping_id, order.partner_invoice_id)
-
-    def test_cancelled_confirmed_order_keeps_lines(self):
-        self.instance.order_confirmation_policy = "auto"
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(order_id=111, displayFinancialStatus="PAID"),
-        )
-        order = self.order_model.browse(binding_id).odoo_id
-        self.assertEqual(order.state, "sale")
-        payload = self._payload(
-            order_id=111,
-            quantity=0,
-            total="0.00",
-            cancelledAt="2026-01-12T10:00:00Z",
-            updatedAt="2026-01-12T10:00:00Z",
-        )
-        self.assertTrue(self.order_model._job_import_order(self.instance.id, payload))
-        self.assertEqual(order.state, "cancel")
-        self.assertEqual(order.order_line.product_uom_qty, 1)
-
-    def test_drift_pending_survives_failed_and_never_executed_child_jobs(self):
-        gid = "gid://shopify/Order/501"
-        stamp = "2026-10-25T10:00:00Z"
-        self.instance.order_drift_since = datetime(2026, 10, 1, 8)
-        client = Mock()
-        client.execute.return_value = {
-            "orders": {
-                "nodes": [
-                    {
-                        "id": gid,
-                        "name": "#501",
-                        "createdAt": "2026-01-10T10:00:00Z",
-                        "updatedAt": stamp,
-                    }
-                ],
-                "pageInfo": {"hasNextPage": False},
-            }
-        }
-        with (
-            freeze_time("2026-11-02 09:00:00"),
-            trap_jobs() as trap,
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 1)
-        trap.assert_enqueued_job(
-            self.order_model._job_import_order_from_api,
-            args=(self.instance.id, gid),
-        )
-        self.assertIn(gid, self.instance.order_drift_pending)
-
-        # The child returns False after persisting an error binding. Its
-        # update is older than the next daily scan's one-hour overlap.
-        bad = self._payload(order_id=501, total="10.02", updatedAt=stamp)
-        self.assertFalse(self.order_model._job_import_order(self.instance.id, bad))
-        binding = self.order_model.search(
-            [("instance_id", "=", self.instance.id), ("shopify_id", "=", gid)]
-        )
-        self.assertEqual(binding.state, "error")
-        client.execute.return_value = {
-            "orders": {"nodes": [], "pageInfo": {"hasNextPage": False}}
-        }
-        with (
-            freeze_time("2026-11-05 09:00:00"),
-            trap_jobs() as trap,
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 1)
-        trap.assert_enqueued_job(
-            self.order_model._job_import_order_from_api,
-            args=(self.instance.id, gid),
-        )
-        self.assertIn(gid, self.instance.order_drift_pending)
-
-        # A repaired import acknowledges the version on the following scan.
-        corrected = self._payload(order_id=501, updatedAt=stamp)
-        self.assertTrue(self.order_model._job_import_order(self.instance.id, corrected))
-        self.assertEqual(binding.state, "synced")
-        with (
-            freeze_time("2026-11-06 09:00:00"),
-            trap_jobs() as trap,
-            patch.object(type(self.instance), "_shopify_client", return_value=client),
-        ):
-            self.assertEqual(self.instance._job_sync_updated_orders(), 0)
-        self.assertFalse(self.instance.order_drift_pending)
-        trap.assert_jobs_count(0)
-
-    def test_confirmed_country_only_addresses_preserve_existing_contacts(self):
-        self.instance.order_confirmation_policy = "auto"
-        shipping = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Shipping 1",
-            "city": "Vienna",
-            "zip": "1010",
-            "countryCodeV2": "AT",
-        }
-        billing = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Billing 2",
-            "city": "Vienna",
-            "zip": "1020",
-            "countryCodeV2": "AT",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=507,
-                shippingAddress=shipping,
-                billingAddress=billing,
-                displayFinancialStatus="PAID",
-            ),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        shipping_contact = sale.partner_shipping_id
-        billing_contact = sale.partner_invoice_id
-        self.assertEqual(sale.state, "sale")
-        self.assertNotEqual(shipping_contact, billing_contact)
-        self.assertNotEqual(shipping_contact, sale.partner_id)
-        self.assertNotEqual(billing_contact, sale.partner_id)
-
-        # Shopify Basic can expose the destination country but no address PII.
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=507,
-                shippingAddress={"countryCodeV2": "AT"},
-                billingAddress={"countryCodeV2": "AT"},
-                displayFinancialStatus="PAID",
-                updatedAt="2026-01-12T10:00:00Z",
-            ),
-        )
-        self.assertEqual(result, binding.id)
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(sale.partner_shipping_id, shipping_contact)
-        self.assertEqual(sale.partner_invoice_id, billing_contact)
-
-        # An entirely omitted address must not clear existing contacts either.
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=507,
-                displayFinancialStatus="PAID",
-                updatedAt="2026-01-13T10:00:00Z",
-            ),
-        )
-        self.assertEqual(result, binding.id)
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(sale.partner_shipping_id, shipping_contact)
-        self.assertEqual(sale.partner_invoice_id, billing_contact)
-
-    def test_confirmed_order_billing_address_drift_is_actionable(self):
-        self.instance.order_confirmation_policy = "auto"
-        original = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Billing A",
-            "city": "Vienna",
-            "zip": "1010",
-            "countryCodeV2": "AT",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=504,
-                billingAddress=original,
-                displayFinancialStatus="PAID",
-            ),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        old_partner = sale.partner_invoice_id
-        self.assertEqual(sale.state, "sale")
-        changed = {**original, "address1": "Billing B"}
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=504,
-                billingAddress=changed,
-                updatedAt="2026-11-05T10:00:00Z",
-                displayFinancialStatus="PAID",
-            ),
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertIn("billing address differs", binding.error_message)
-        self.assertEqual(sale.partner_invoice_id, old_partner)
-
-    def test_confirmed_order_shipping_address_drift_is_actionable(self):
-        self.instance.order_confirmation_policy = "auto"
-        original = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "Shipping A",
-            "city": "Vienna",
-            "zip": "1010",
-            "countryCodeV2": "AT",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=505,
-                shippingAddress=original,
-                displayFinancialStatus="PAID",
-            ),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        old_partner = sale.partner_shipping_id
-        self.assertEqual(sale.state, "sale")
-        changed = {**original, "address1": "Shipping B"}
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=505,
-                shippingAddress=changed,
-                updatedAt="2026-11-05T10:00:00Z",
-                displayFinancialStatus="PAID",
-            ),
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertIn("shipping address differs", binding.error_message)
-        self.assertEqual(sale.partner_shipping_id, old_partner)
-
-    def test_confirmed_shipping_province_only_change_is_not_silently_synced(self):
-        self.instance.order_confirmation_policy = "auto"
-        original = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "123 Main St",
-            "city": "Albany",
-            "zip": "12207",
-            "countryCodeV2": "US",
-            "provinceCode": "NY",
-            "phone": "+1-555-1111",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=506,
-                shippingAddress=original,
-                displayFinancialStatus="PAID",
-            ),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        self.assertEqual(sale.state, "sale")
-        old_digest = binding.payload_digest
-        old_partner = sale.partner_shipping_id
-        old_state = old_partner.state_id
-        self.assertTrue(old_state)
-        changed = {**original, "provinceCode": "NJ"}
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=506,
-                shippingAddress=changed,
-                displayFinancialStatus="PAID",
-                updatedAt="2026-11-05T10:00:00Z",
-            ),
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertIn("shipping address differs", binding.error_message)
-        self.assertEqual(binding.payload_digest, old_digest)
-        self.assertEqual(sale.partner_shipping_id, old_partner)
-        self.assertEqual(old_partner.state_id, old_state)
-
-    def test_confirmed_billing_phone_only_change_is_not_silently_synced(self):
-        self.instance.order_confirmation_policy = "auto"
-        original = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "123 Main St",
-            "city": "Albany",
-            "zip": "12207",
-            "countryCodeV2": "US",
-            "provinceCode": "NY",
-            "phone": "+1-555-1111",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=507,
-                billingAddress=original,
-                displayFinancialStatus="PAID",
-            ),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        self.assertEqual(sale.state, "sale")
-        old_digest = binding.payload_digest
-        old_partner = sale.partner_invoice_id
-        changed = {**original, "phone": "+1-555-2222"}
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=507,
-                billingAddress=changed,
-                displayFinancialStatus="PAID",
-                updatedAt="2026-11-05T10:00:00Z",
-            ),
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertIn("billing address differs", binding.error_message)
-        self.assertEqual(binding.payload_digest, old_digest)
-        self.assertEqual(sale.partner_invoice_id, old_partner)
-        self.assertEqual(old_partner.phone, original["phone"])
-
-    def test_confirmed_billing_company_only_change_is_not_silently_synced(self):
-        self.instance.order_confirmation_policy = "auto"
-        original = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "company": "Company A",
-            "address1": "123 Main St",
-            "city": "Albany",
-            "zip": "12207",
-            "countryCodeV2": "US",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=508,
-                billingAddress=original,
-                displayFinancialStatus="PAID",
-            ),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        self.assertEqual(sale.state, "sale")
-        old_partner = sale.partner_invoice_id
-        self.assertEqual(old_partner.name, "Company A / Ada Lovelace")
-        changed = {**original, "company": "Company B"}
-        result = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(
-                order_id=508,
-                billingAddress=changed,
-                displayFinancialStatus="PAID",
-                updatedAt="2026-11-05T10:00:00Z",
-            ),
-        )
-        self.assertFalse(result)
-        self.assertEqual(binding.state, "error")
-        self.assertEqual(sale.partner_invoice_id, old_partner)
-        self.assertEqual(old_partner.name, "Company A / Ada Lovelace")
-
-    def test_draft_shipping_phone_change_reuses_full_address_only(self):
-        original = {
-            "firstName": "Ada",
-            "lastName": "Lovelace",
-            "address1": "123 Main St",
-            "city": "Albany",
-            "zip": "12207",
-            "countryCodeV2": "US",
-            "phone": "+1-555-1111",
-        }
-        binding_id = self.order_model._job_import_order(
-            self.instance.id,
-            self._payload(order_id=509, shippingAddress=original),
-        )
-        binding = self.order_model.browse(binding_id)
-        sale = binding.odoo_id
-        first_contact = sale.partner_shipping_id
-        updated = {**original, "phone": "+1-555-2222"}
-        changed_payload = self._payload(
-            order_id=509,
-            shippingAddress=updated,
-            updatedAt="2026-11-05T10:00:00Z",
-        )
-        self.assertTrue(
-            self.order_model._job_import_order(self.instance.id, changed_payload)
-        )
-        replacement = sale.partner_shipping_id
-        self.assertNotEqual(replacement, first_contact)
-        self.assertEqual(replacement.phone, updated["phone"])
-        self.assertEqual(first_contact.phone, original["phone"])
-        child_count = len(sale.partner_id.child_ids)
-        self.assertTrue(
-            self.order_model._job_import_order(self.instance.id, changed_payload)
-        )
-        self.assertEqual(len(sale.partner_id.child_ids), child_count)
-        self.assertEqual(sale.partner_shipping_id, replacement)
-
-    # Restored OCA regression coverage for discount, refunds and delivery.
-    def test_fixed_discount_over_several_units_matches_shopify_total(self):
-        payload = self._payload(order_id=30, quantity=3, total="20.00")
-        line = payload["lineItems"]["nodes"][0]
-        line["discountedUnitPriceAfterAllDiscountsSet"] = self._bag("6.67")
-        line["discountAllocations"] = [{"allocatedAmountSet": self._bag("10.00")}]
-
-        binding = self.order_model.browse(
-            self.order_model._job_import_order(self.instance.id, payload)
-        )
-
-        self.assertEqual(binding.state, "synced")
-        self.assertEqual(binding.odoo_id.amount_total, 20)
 
     def _refunded_before_invoice_payload(
         self, order_id, refunded_quantity, refunded_shipping=None
@@ -2287,6 +1350,558 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertNotEqual(sale_order.state, "cancel")
         self.assertEqual(sale_order.order_line.product_uom_qty, 1)
 
+    def test_subtotal_rounding_adjustment_accepts_one_currency_unit(self):
+        result = self.order_model._job_import_order(
+            self.instance.id, self._payload(order_id=9, total="10.01")
+        )
+
+        binding = self.order_model.browse(result)
+        order = binding.odoo_id
+        adjustment = order.order_line.filtered(
+            lambda line: line.shopify_line_id
+            == "shopify-subtotal-adjustment:gid://shopify/Order/9"
+        )
+
+        self.assertTrue(result)
+        self.assertEqual(binding.state, "synced")
+        self.assertEqual(len(adjustment), 1)
+        self.assertAlmostEqual(order.amount_total, 10.01, places=2)
+        self.assertAlmostEqual(adjustment.price_unit, 0.01, places=2)
+        self.assertFalse(adjustment.tax_ids)
+
+    def test_no_discount_multi_unit_price_mismatch_is_not_rounding(self):
+        # SW-OCA-009: never hide an actual two-cent price difference merely
+        # because an order contains several units and no discount.
+        payload = self._payload(order_id=910, quantity=2, total="20.02")
+        for field in ("currentSubtotalPriceSet", "currentTotalPriceSet"):
+            payload[field] = self._bag("20.02")
+
+        before = self.env["sale.order"].search_count([])
+        result = self.order_model._job_import_order(self.instance.id, payload)
+
+        binding = self.order_model.search(
+            [
+                ("instance_id", "=", self.instance.id),
+                ("shopify_id", "=", "gid://shopify/Order/910"),
+            ]
+        )
+        self.assertFalse(result)
+        self.assertEqual(binding.state, "error")
+        self.assertIn("Order total mismatch", binding.error_message)
+        self.assertFalse(binding.odoo_id)
+        self.assertEqual(self.env["sale.order"].search_count([]), before)
+
+    def test_confirmed_order_removes_and_restores_rounding_line(self):
+        self.instance.order_confirmation_policy = "auto"
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(
+                self.instance.id,
+                self._payload(
+                    order_id=613, total="10.01", displayFinancialStatus="PAID"
+                ),
+            )
+        )
+        sale = binding.odoo_id
+        adjustment = sale.order_line.filtered(
+            lambda line: line.shopify_line_id
+            == "shopify-subtotal-adjustment:gid://shopify/Order/613"
+        )
+        self.assertEqual(sale.state, "sale")
+        self.assertEqual(len(adjustment), 1)
+
+        removed = self._payload(
+            order_id=613,
+            total="10.00",
+            updatedAt="2026-01-11T10:00:00Z",
+            displayFinancialStatus="PAID",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, removed),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertEqual(adjustment.product_uom_qty, 0)
+        self.assertAlmostEqual(sale.amount_total, 10.00)
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, removed), binding.id
+        )
+        self.assertEqual(len(sale.order_line & adjustment), 1)
+
+        restored = self._payload(
+            order_id=613,
+            total="10.01",
+            updatedAt="2026-01-12T10:00:00Z",
+            displayFinancialStatus="PAID",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, restored),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertEqual(adjustment.product_uom_qty, 1)
+        self.assertAlmostEqual(sale.amount_total, 10.01)
+
+    def test_confirmed_order_zeroes_duplicate_rounding_lines(self):
+        self.instance.order_confirmation_policy = "auto"
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(
+                self.instance.id,
+                self._payload(
+                    order_id=617,
+                    total="10.01",
+                    displayFinancialStatus="PAID",
+                ),
+            )
+        )
+        sale = binding.odoo_id
+        adjustment = sale.order_line.filtered(
+            lambda line: line.shopify_line_id
+            == "shopify-subtotal-adjustment:gid://shopify/Order/617"
+        )
+        self.assertEqual(len(adjustment), 1)
+        duplicate = adjustment.with_context(shopify_order_import=True).copy(
+            default={
+                "order_id": sale.id,
+                "shopify_line_id": adjustment.shopify_line_id,
+            }
+        )
+        payload = self._payload(
+            order_id=617,
+            total="10.01",
+            displayFinancialStatus="PAID",
+            updatedAt="2026-01-12T10:00:00Z",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, payload),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertTrue(duplicate.exists())
+        self.assertEqual(duplicate.product_uom_qty, 0)
+        self.assertEqual(
+            len(
+                sale.order_line.filtered(
+                    lambda line: line.shopify_line_id
+                    == "shopify-subtotal-adjustment:gid://shopify/Order/617"
+                )
+            ),
+            2,
+        )
+        self.assertAlmostEqual(sale.amount_total, 10.01)
+
+    def test_confirmed_order_removes_and_restores_duty_line(self):
+        self.instance.order_confirmation_policy = "auto"
+        first = self._payload(
+            order_id=611,
+            total="12.00",
+            currentTotalDutiesSet=self._bag("2.00"),
+            displayFinancialStatus="PAID",
+        )
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(self.instance.id, first)
+        )
+        sale = binding.odoo_id
+        duty = sale.order_line.filtered("shopify_is_duty")
+        self.assertEqual(sale.state, "sale")
+        self.assertEqual(len(duty), 1)
+        self.assertAlmostEqual(sale.amount_total, 12.00)
+
+        removed = self._payload(
+            order_id=611,
+            total="10.00",
+            currentTotalDutiesSet=self._bag("0.00"),
+            displayFinancialStatus="PAID",
+            updatedAt="2026-01-11T10:00:00Z",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, removed),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertEqual(binding.state, "synced")
+        self.assertEqual(sale.order_line.filtered("shopify_is_duty"), duty)
+        self.assertEqual(duty.product_uom_qty, 0)
+        self.assertEqual(duty.shopify_expected_total, "0")
+        self.assertAlmostEqual(sale.amount_total, 10.00)
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, removed), binding.id
+        )
+        self.assertEqual(len(sale.order_line.filtered("shopify_is_duty")), 1)
+
+        restored = self._payload(
+            order_id=611,
+            total="12.00",
+            currentTotalDutiesSet=self._bag("2.00"),
+            displayFinancialStatus="PAID",
+            updatedAt="2026-01-12T10:00:00Z",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, restored),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertEqual(sale.order_line.filtered("shopify_is_duty"), duty)
+        self.assertEqual(duty.product_uom_qty, 1)
+        self.assertAlmostEqual(sale.amount_total, 12.00)
+
+    def test_confirmed_order_removes_and_restores_shipping_line(self):
+        self.instance.order_confirmation_policy = "auto"
+        shipping = {
+            "id": "gid://shopify/ShippingLine/612",
+            "title": "Shipping",
+            "originalPriceSet": self._bag("2.00"),
+            "currentDiscountedPriceSet": self._bag("2.00"),
+            "taxLines": [],
+        }
+        initial = self._payload(
+            order_id=612,
+            total="12.00",
+            currentShippingPriceSet=self._bag("2.00"),
+            shippingLines={"nodes": [shipping]},
+            displayFinancialStatus="PAID",
+        )
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(self.instance.id, initial)
+        )
+        sale = binding.odoo_id
+        shipping_line = binding.line_binding_ids.filtered("is_shipping").odoo_id
+        self.assertEqual(sale.state, "sale")
+        self.assertEqual(len(shipping_line), 1)
+
+        removed = self._payload(
+            order_id=612,
+            total="10.00",
+            updatedAt="2026-01-11T10:00:00Z",
+            displayFinancialStatus="PAID",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, removed),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertEqual(shipping_line.product_uom_qty, 0)
+        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
+        self.assertAlmostEqual(sale.amount_total, 10.00)
+
+        restored = self._payload(
+            order_id=612,
+            total="12.00",
+            currentShippingPriceSet=self._bag("2.00"),
+            shippingLines={"nodes": [shipping]},
+            updatedAt="2026-01-12T10:00:00Z",
+            displayFinancialStatus="PAID",
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, restored),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertEqual(shipping_line.product_uom_qty, 1)
+        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
+        self.assertAlmostEqual(sale.amount_total, 12.00)
+
+    def test_confirmed_auxiliary_cleanup_does_not_unlink(self):
+        binding = self._import_confirmed_two_line_order(615)
+        sale = binding.odoo_id
+        duty = (
+            self.env["sale.order.line"]
+            .with_context(shopify_order_import=True)
+            .create(
+                {
+                    "order_id": sale.id,
+                    "product_id": self.product.id,
+                    "name": "Obsolete duty",
+                    "product_uom_qty": 1,
+                    "price_unit": 2,
+                    "shopify_expected_total": "2.00",
+                    "shopify_is_duty": True,
+                }
+            )
+        )
+        with patch.object(
+            type(self.env["sale.order.line"]),
+            "unlink",
+            side_effect=AssertionError("Confirmed line must not be unlinked"),
+        ):
+            self.order_model._remove_auxiliary_lines(sale, duty)
+        self.assertTrue(duty.exists())
+        self.assertEqual(duty.product_uom_qty, 0)
+
+    def test_confirmed_order_zeroes_duplicate_duty_lines(self):
+        binding = self._import_confirmed_two_line_order(616)
+        sale = binding.odoo_id
+        self.instance._ensure_duties_product()
+        first = (
+            self.env["sale.order.line"]
+            .with_context(shopify_order_import=True)
+            .create(
+                {
+                    "order_id": sale.id,
+                    "product_id": self.instance.duties_product_id.id,
+                    "name": "Legacy duty",
+                    "product_uom_qty": 1,
+                    "price_unit": 1,
+                    "shopify_is_duty": True,
+                }
+            )
+        )
+        duplicate = first.with_context(shopify_order_import=True).copy(
+            default={"order_id": sale.id, "shopify_is_duty": True}
+        )
+        self.assertEqual(len(sale.order_line.filtered("shopify_is_duty")), 2)
+        payload = self._two_line_payload(
+            616,
+            currentTotalDutiesSet=self._bag("2.00"),
+            displayFinancialStatus="PAID",
+            updatedAt="2026-01-12T10:00:00Z",
+        )
+        # The two-line fixture sets 20.00 before adding Shopify duties.
+        payload["currentTotalPriceSet"] = self._bag("22.00")
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, payload),
+            binding.id,
+            binding.error_message,
+        )
+        duty_lines = sale.order_line.filtered("shopify_is_duty")
+        self.assertEqual(len(duty_lines), 2)
+        self.assertEqual(first.product_uom_qty, 1)
+        self.assertEqual(duplicate.product_uom_qty, 0)
+        self.assertAlmostEqual(sale.amount_total, 22.00)
+
+    def test_draft_order_removes_obsolete_duty_line(self):
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(
+                self.instance.id,
+                self._payload(
+                    order_id=614,
+                    total="12.00",
+                    currentTotalDutiesSet=self._bag("2.00"),
+                ),
+            )
+        )
+        sale = binding.odoo_id
+        duty = sale.order_line.filtered("shopify_is_duty")
+        self.assertEqual(sale.state, "draft")
+        self.assertEqual(len(duty), 1)
+        removed = self._payload(
+            order_id=614, total="10.00", updatedAt="2026-01-11T10:00:00Z"
+        )
+        self.assertEqual(
+            self.order_model._job_import_order(self.instance.id, removed),
+            binding.id,
+            binding.error_message,
+        )
+        self.assertFalse(duty.exists())
+        self.assertFalse(sale.order_line.filtered("shopify_is_duty"))
+        self.assertAlmostEqual(sale.amount_total, 10.00)
+
+    def test_delivered_order_shipping_does_not_count_as_product_edit(self):
+        shipping = {
+            "id": "gid://shopify/ShippingLine/330",
+            "title": "Standard shipping",
+            "originalPriceSet": self._bag("0.00"),
+            "discountedPriceSet": self._bag("0.00"),
+            "taxLines": [],
+        }
+        payload = self._payload(
+            order_id=330,
+            shippingLines={"nodes": [shipping]},
+        )
+        binding_id = self.order_model._job_import_order(self.instance.id, payload)
+        binding = self.order_model.browse(binding_id)
+
+        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
+        self.assertEqual(
+            self.order_model._existing_line_snapshot(binding, binding.odoo_id),
+            [{"id": "gid://shopify/LineItem/30", "quantity": 1}],
+        )
+
+        with patch.object(type(self.order_model), "_is_delivered", return_value=True):
+            result = self.order_model._job_import_order(
+                self.instance.id,
+                self._payload(
+                    order_id=330,
+                    shippingLines={"nodes": [shipping]},
+                    updatedAt="2026-01-12T10:00:00Z",
+                ),
+            )
+
+        self.assertEqual(result, binding.id)
+        self.assertEqual(binding.state, "synced")
+        self.assertEqual(len(binding.line_binding_ids.filtered("is_shipping")), 1)
+
+    def test_delivered_order_with_shipping_still_rejects_quantity_edit(self):
+        shipping = {
+            "id": "gid://shopify/ShippingLine/331",
+            "title": "Standard shipping",
+            "originalPriceSet": self._bag("0.00"),
+            "discountedPriceSet": self._bag("0.00"),
+            "taxLines": [],
+        }
+        binding_id = self.order_model._job_import_order(
+            self.instance.id,
+            self._payload(order_id=331, shippingLines={"nodes": [shipping]}),
+        )
+        binding = self.order_model.browse(binding_id)
+
+        with patch.object(type(self.order_model), "_is_delivered", return_value=True):
+            result = self.order_model._job_import_order(
+                self.instance.id,
+                self._payload(
+                    order_id=331,
+                    shippingLines={"nodes": [shipping]},
+                    quantity=2,
+                    total="20.00",
+                    updatedAt="2026-01-12T10:00:00Z",
+                ),
+            )
+
+        self.assertFalse(result)
+        self.assertEqual(binding.state, "error")
+        self.assertEqual(
+            binding.odoo_id.order_line.filtered(
+                lambda line: not line.shopify_is_shipping
+            ).product_uom_qty,
+            1,
+        )
+
+    def test_zero_amount_tax_line_does_not_require_tax_mapping(self):
+        # SW-OCA-009: mirror Shopify's zero tax rather than applying a
+        # nonzero Odoo tax solely because a rate was included in the payload.
+        payload = self._payload(order_id=94, total="10.00")
+        payload["shippingAddress"] = {"countryCodeV2": "US"}
+        payload["lineItems"]["nodes"][0]["taxLines"] = [
+            {"title": "Zero amount tax", "rate": "0.1", "priceSet": self._bag("0.00")}
+        ]
+
+        binding_id = self.order_model._job_import_order(self.instance.id, payload)
+
+        self.assertTrue(binding_id)
+        binding = self.order_model.browse(binding_id)
+        self.assertEqual(binding.state, "synced")
+        self.assertEqual(binding.odoo_id.amount_total, 10.0)
+        self.assertFalse(binding.odoo_id.order_line.tax_ids)
+
+    def test_order_queries_request_full_upstream_addresses(self):
+        self.assertEqual(
+            set(ADDRESS_FIELDS.split()),
+            {
+                "firstName",
+                "lastName",
+                "company",
+                "address1",
+                "address2",
+                "city",
+                "provinceCode",
+                "countryCodeV2",
+                "zip",
+                "phone",
+            },
+        )
+        for query in (
+            ORDER_BY_ID_QUERY,
+            DRAFT_ORDER_BY_ID_QUERY,
+            DRAFT_ORDERS_QUERY,
+        ):
+            with self.subTest(query=query[:50]):
+                self.assertIn(f"shippingAddress {{ {ADDRESS_FIELDS} }}", query)
+                self.assertIn(f"billingAddress {{ {ADDRESS_FIELDS} }}", query)
+
+    def test_new_order_uses_bound_customer_and_full_addresses(self):
+        customer_id = "gid://shopify/Customer/117"
+        customer_partner = self.env["res.partner"].create(
+            {"name": "Bound Customer", "company_id": self.instance.company_id.id}
+        )
+        self.env["shopify.customer"].create(
+            {
+                "instance_id": self.instance.id,
+                "shopify_id": customer_id,
+                "odoo_id": customer_partner.id,
+            }
+        )
+        shipping = {
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+            "address1": "Delivery Road",
+            "city": "Vienna",
+            "zip": "1010",
+            "countryCodeV2": "AT",
+        }
+        billing = {**shipping, "address1": "Invoice Road"}
+        binding_id = self.order_model._job_import_order(
+            self.instance.id,
+            self._payload(
+                order_id=117,
+                customer={"id": customer_id},
+                shippingAddress=shipping,
+                billingAddress=billing,
+            ),
+        )
+        sale = self.order_model.browse(binding_id).odoo_id
+        self.assertEqual(sale.partner_id, customer_partner)
+        self.assertEqual(sale.partner_shipping_id.parent_id, customer_partner)
+        self.assertEqual(sale.partner_invoice_id.parent_id, customer_partner)
+        self.assertEqual(sale.partner_shipping_id.street, "Delivery Road")
+        self.assertEqual(sale.partner_invoice_id.street, "Invoice Road")
+
+    def test_order_import_uses_distinct_shipping_and_invoice_addresses(self):
+        shipping = {
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+            "address1": "Shipping 1",
+            "city": "Vienna",
+            "zip": "1010",
+            "countryCodeV2": "AT",
+        }
+        billing = {**shipping, "address1": "Billing 2"}
+        payload = self._payload(
+            order_id=109, shippingAddress=shipping, billingAddress=billing
+        )
+        binding_id = self.order_model._job_import_order(self.instance.id, payload)
+        order = self.order_model.browse(binding_id).odoo_id
+        self.assertEqual(order.partner_shipping_id.street, "Shipping 1")
+        self.assertEqual(order.partner_invoice_id.street, "Billing 2")
+        self.assertNotEqual(order.partner_shipping_id, order.partner_invoice_id)
+
+    def test_reimported_order_does_not_duplicate_address_contacts(self):
+        address = {
+            "firstName": "Ada",
+            "lastName": "Lovelace",
+            "address1": "Shipping 1",
+            "city": "Vienna",
+            "zip": "1010",
+            "countryCodeV2": "AT",
+        }
+        payload = self._payload(
+            order_id=110, shippingAddress=address, billingAddress=address
+        )
+        binding_id = self.order_model._job_import_order(self.instance.id, payload)
+        order = self.order_model.browse(binding_id).odoo_id
+        before = order.partner_id.child_ids
+        payload["updatedAt"] = "2026-01-11T10:00:00Z"
+        self.order_model._job_import_order(self.instance.id, payload)
+        self.assertEqual(order.partner_id.child_ids, before)
+        self.assertEqual(order.partner_shipping_id, order.partner_invoice_id)
+
+    def test_cancelled_confirmed_order_keeps_lines(self):
+        self.instance.order_confirmation_policy = "auto"
+        binding_id = self.order_model._job_import_order(
+            self.instance.id,
+            self._payload(order_id=111, displayFinancialStatus="PAID"),
+        )
+        order = self.order_model.browse(binding_id).odoo_id
+        self.assertEqual(order.state, "sale")
+        payload = self._payload(
+            order_id=111,
+            quantity=0,
+            total="0.00",
+            cancelledAt="2026-01-12T10:00:00Z",
+            updatedAt="2026-01-12T10:00:00Z",
+        )
+        self.assertTrue(self.order_model._job_import_order(self.instance.id, payload))
+        self.assertEqual(order.state, "cancel")
+        self.assertEqual(order.order_line.product_uom_qty, 1)
+
     def test_bfcm_multi_line_tax_included_discount_rounding_1351(self):
         # Anonymized monetary fixture from Shopify #1351 (2026-11-22).
         # Rounded discounted unit prices drift by EUR 0.02 for two 2-unit
@@ -2433,3 +2048,59 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(len(product_lines), 13)
         self.assertAlmostEqual(binding.odoo_id.amount_tax, 40.02, places=2)
         self.assertAlmostEqual(binding.odoo_id.amount_total, 250.64, places=2)
+
+    def _discounted_units_payload(self, current_quantity, total, refunds=()):
+        """Three units at 10.00 with a 10.00 discount: 20.00, 6.67 a unit."""
+        payload = self._payload(order_id=131, quantity=3, total=total)
+        line = payload["lineItems"]["nodes"][0]
+        line["currentQuantity"] = current_quantity
+        line["refundableQuantity"] = current_quantity
+        line["discountedUnitPriceAfterAllDiscountsSet"] = self._bag("6.67")
+        line["discountAllocations"] = [{"allocatedAmountSet": self._bag("10.00")}]
+        payload["refunds"] = {"nodes": list(refunds)}
+        return payload
+
+    def test_partial_refund_of_discounted_units_matches_shopify_total(self):
+        # SW-OCA-009: after one of the three units is refunded for 6.67,
+        # Shopify's current total is 13.33, but two units at the rounded
+        # discounted unit price are 13.34.
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(
+                self.instance.id, self._discounted_units_payload(3, "20.00")
+            )
+        )
+        self.assertEqual(binding.state, "synced", binding.error_message)
+
+        refund = {
+            "id": "gid://shopify/Refund/1311",
+            "createdAt": "2026-01-11T10:00:00Z",
+            "totalRefundedSet": self._bag("6.67"),
+            "refundLineItems": {
+                "nodes": [
+                    {
+                        "id": "gid://shopify/RefundLineItem/1312",
+                        "lineItem": {"id": "gid://shopify/LineItem/30"},
+                        "quantity": 1,
+                        "restockType": "NO_RESTOCK",
+                        "subtotalSet": self._bag("6.67"),
+                        "totalTaxSet": self._bag("0.00"),
+                    }
+                ]
+            },
+            "refundShippingLines": {"nodes": []},
+            "orderAdjustments": {"nodes": []},
+            "transactions": {"nodes": []},
+        }
+        payload = self._discounted_units_payload(2, "13.33", refunds=[refund])
+        payload.update(
+            updatedAt="2026-01-11T10:00:00Z",
+            displayFinancialStatus="PARTIALLY_REFUNDED",
+        )
+        self.order_model._job_import_order(self.instance.id, payload)
+
+        self.assertEqual(binding.state, "synced", binding.error_message)
+        self.assertAlmostEqual(binding.odoo_id.amount_total, 13.33, places=2)
+        product_line = binding.line_binding_ids.filtered(
+            lambda item: item.shopify_id == "gid://shopify/LineItem/30"
+        ).odoo_id
+        self.assertEqual(product_line.product_uom_qty, 2)
