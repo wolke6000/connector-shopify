@@ -2048,3 +2048,59 @@ class TestShopifyOrderSync(AccountTestInvoicingCommon):
         self.assertEqual(len(product_lines), 13)
         self.assertAlmostEqual(binding.odoo_id.amount_tax, 40.02, places=2)
         self.assertAlmostEqual(binding.odoo_id.amount_total, 250.64, places=2)
+
+    def _discounted_units_payload(self, current_quantity, total, refunds=()):
+        """Three units at 10.00 with a 10.00 discount: 20.00, 6.67 a unit."""
+        payload = self._payload(order_id=131, quantity=3, total=total)
+        line = payload["lineItems"]["nodes"][0]
+        line["currentQuantity"] = current_quantity
+        line["refundableQuantity"] = current_quantity
+        line["discountedUnitPriceAfterAllDiscountsSet"] = self._bag("6.67")
+        line["discountAllocations"] = [{"allocatedAmountSet": self._bag("10.00")}]
+        payload["refunds"] = {"nodes": list(refunds)}
+        return payload
+
+    def test_partial_refund_of_discounted_units_matches_shopify_total(self):
+        # SW-OCA-009: after one of the three units is refunded for 6.67,
+        # Shopify's current total is 13.33, but two units at the rounded
+        # discounted unit price are 13.34.
+        binding = self.order_model.browse(
+            self.order_model._job_import_order(
+                self.instance.id, self._discounted_units_payload(3, "20.00")
+            )
+        )
+        self.assertEqual(binding.state, "synced", binding.error_message)
+
+        refund = {
+            "id": "gid://shopify/Refund/1311",
+            "createdAt": "2026-01-11T10:00:00Z",
+            "totalRefundedSet": self._bag("6.67"),
+            "refundLineItems": {
+                "nodes": [
+                    {
+                        "id": "gid://shopify/RefundLineItem/1312",
+                        "lineItem": {"id": "gid://shopify/LineItem/30"},
+                        "quantity": 1,
+                        "restockType": "NO_RESTOCK",
+                        "subtotalSet": self._bag("6.67"),
+                        "totalTaxSet": self._bag("0.00"),
+                    }
+                ]
+            },
+            "refundShippingLines": {"nodes": []},
+            "orderAdjustments": {"nodes": []},
+            "transactions": {"nodes": []},
+        }
+        payload = self._discounted_units_payload(2, "13.33", refunds=[refund])
+        payload.update(
+            updatedAt="2026-01-11T10:00:00Z",
+            displayFinancialStatus="PARTIALLY_REFUNDED",
+        )
+        self.order_model._job_import_order(self.instance.id, payload)
+
+        self.assertEqual(binding.state, "synced", binding.error_message)
+        self.assertAlmostEqual(binding.odoo_id.amount_total, 13.33, places=2)
+        product_line = binding.line_binding_ids.filtered(
+            lambda item: item.shopify_id == "gid://shopify/LineItem/30"
+        ).odoo_id
+        self.assertEqual(product_line.product_uom_qty, 2)
